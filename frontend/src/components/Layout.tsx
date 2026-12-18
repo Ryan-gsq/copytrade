@@ -164,27 +164,29 @@ export function Layout({ children }: { children: ReactNode }) {
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 md:pl-[220px] flex flex-col min-w-0">
-        {/* Mobile Sticky Top Header (48px) */}
-        <header className="md:hidden sticky top-0 z-20 h-[48px] bg-[#FAF9F5]/95 border-b border-[#E6DFD8] px-4 flex items-center justify-between">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className={`h-2 w-2 rounded-full ${sseConnected ? 'bg-[#228B67]' : 'bg-[#D48A1E] animate-pulse-dot'}`} />
-            <span className="font-serif text-[18px] font-medium text-[#141413] truncate">{pageTitle}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            {quiet?.global_mute ? (
-              <button
-                type="button"
-                onClick={() => toggleMute.mutate(false)}
-                className="inline-flex items-center gap-1 rounded-full bg-[#FBF1DF] border border-[#EAD0A2] px-2 py-0.5 text-[11px] text-[#9E5E0A]"
-              >
-                <BellOff className="h-3 w-3" strokeWidth={1.5} />
-                静音中
-              </button>
-            ) : null}
-            <Link to="/discover" className="text-[12px] font-medium text-[#CC785C]">
-              发现
-            </Link>
+      <div className="flex-1 md:pl-[220px] pt-[calc(48px+env(safe-area-inset-top))] md:pt-0 flex flex-col min-w-0">
+        {/* Mobile Fixed Opaque Top Header (48px + iOS safe-area-inset-top; alpha=1 clears iOS 26/27 top edge blur) */}
+        <header className="md:hidden fixed top-0 inset-x-0 z-30 bg-[#FAF9F5] border-b border-[#E6DFD8] pt-safe">
+          <div className="h-[48px] px-4 flex items-center justify-between">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className={`h-2 w-2 rounded-full ${sseConnected ? 'bg-[#228B67]' : 'bg-[#D48A1E] animate-pulse-dot'}`} />
+              <span className="font-serif text-[18px] font-medium text-[#141413] truncate">{pageTitle}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {quiet?.global_mute ? (
+                <button
+                  type="button"
+                  onClick={() => toggleMute.mutate(false)}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#FBF1DF] border border-[#EAD0A2] px-2 py-0.5 text-[11px] text-[#9E5E0A]"
+                >
+                  <BellOff className="h-3 w-3" strokeWidth={1.5} />
+                  静音中
+                </button>
+              ) : null}
+              <Link to="/discover" className="text-[12px] font-medium text-[#CC785C]">
+                发现
+              </Link>
+            </div>
           </div>
         </header>
 

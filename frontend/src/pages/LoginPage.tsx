@@ -33,7 +33,7 @@ export function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen grid lg:grid-cols-12 bg-[#FAF9F5]">
+    <div className="min-h-screen grid lg:grid-cols-12 bg-[#FAF9F5] pt-safe lg:pt-0">
       {/* Left Warm Obsidian Editorial Column */}
       <div className="hidden lg:flex lg:col-span-5 bg-[#181715] text-[#FAF9F5] p-12 flex-col justify-between border-r border-[#2A2724]">
         <div className="flex items-center gap-3">

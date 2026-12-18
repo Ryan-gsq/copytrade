@@ -21,7 +21,7 @@ export default defineConfig({
         name: 'Copytrade 监控台',
         short_name: 'Copytrade',
         description: '币安合约带单监控、深度取证分析与实时推送终端',
-        theme_color: '#181715',
+        theme_color: '#FAF9F5',
         background_color: '#FAF9F5',
         display: 'standalone',
         orientation: 'portrait',

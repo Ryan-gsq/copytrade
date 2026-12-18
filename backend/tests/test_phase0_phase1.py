@@ -609,6 +609,63 @@ def test_mfe_mae_independent_monotonic_on_partial_close() -> None:
     assert mfe_v == Decimal("5000")
 
 
+def test_webpush_pem_vapid_signing() -> None:
+    import base64
+    import os
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from pywebpush import webpush
+
+    from app.adapters.webpush import WebPushAdapter, load_vapid_key
+    from app.ports.channel import PermanentDeliveryError
+    from app.security import generate_vapid_keypair
+
+    pub, priv_pem = generate_vapid_keypair()
+    rk = ec.generate_private_key(ec.SECP256R1())
+    rpub = (
+        base64.urlsafe_b64encode(
+            rk.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        )
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    rauth = base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode("ascii")
+
+    for raw_key in (priv_pem, priv_pem.replace("\n", "\\n")):
+        vapid_obj = load_vapid_key(raw_key)
+        rendered = webpush(
+            subscription_info={"endpoint": "https://web.push.apple.com/test", "keys": {"p256dh": rpub, "auth": rauth}},
+            data='{"title":"ping"}',
+            vapid_private_key=vapid_obj,
+            vapid_claims={"sub": "mailto:admin@example.com"},
+            ttl=60,
+            curl=True,
+        )
+        assert isinstance(rendered, str)
+        assert "vapid t=" in rendered
+        assert pub in rendered
+
+    bad = WebPushAdapter(vapid_private_key="-----BEGIN PRIVATE KEY-----\nbad\n-----END PRIVATE KEY-----", vapid_subject="mailto:a@b.com")
+    with pytest.raises(PermanentDeliveryError, match="VAPID 私钥格式无效"):
+        asyncio.run(
+            bad.send(
+                destination="https://web.push.apple.com/test",
+                config={"p256dh": rpub, "auth": rauth},
+                event_id="e1",
+                trader_id="t1",
+                trader_name="n1",
+                title="t",
+                summary="s",
+                primary_topic="risk",
+                has_risk=False,
+                risk_reason=None,
+                payload={},
+                base_url="",
+            )
+        )
+
+
 def test_architecture_import_boundaries() -> None:
     forbidden_domain = {"sqlalchemy", "fastapi", "httpx", "websockets", "starlette", "alembic"}
     forbidden_domain_rel = {"adapters", "services", "api", "queries", "storage", "models", "db", "config"}
