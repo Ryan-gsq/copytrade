@@ -1,0 +1,128 @@
+services:
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: copytrade-backend:latest
+    container_name: copytrade-migrate
+    restart: "no"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DATABASE_PATH: ${DATABASE_PATH:-/data/copytrade.sqlite3}
+      SECRET_KEY: ${SECRET_KEY:-}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:admin@copytrade.local}
+      SEED_DEMO: ${SEED_DEMO:-false}
+      AUTO_MIGRATE: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./data:/data
+    command: ["python", "-m", "app.cli", "migrate"]
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: copytrade-backend:latest
+    container_name: copytrade-api
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DATABASE_PATH: ${DATABASE_PATH:-/data/copytrade.sqlite3}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-this-strong-password}
+      SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-30}
+      SECRET_KEY: ${SECRET_KEY:-}
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:admin@copytrade.local}
+      SEED_DEMO: ${SEED_DEMO:-false}
+      MERGE_WINDOW_SECONDS: ${MERGE_WINDOW_SECONDS:-15}
+      ENABLE_MARKET_WS: ${ENABLE_MARKET_WS:-true}
+      AUTO_MIGRATE: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./data:/data
+    command:
+      - "uvicorn"
+      - "app.main:app"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--proxy-headers"
+      - "--forwarded-allow-ips=${TRUSTED_PROXY_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    image: copytrade-backend:latest
+    container_name: copytrade-worker
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DATABASE_PATH: ${DATABASE_PATH:-/data/copytrade.sqlite3}
+      SECRET_KEY: ${SECRET_KEY:-}
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:admin@copytrade.local}
+      SEED_DEMO: "false"
+      MERGE_WINDOW_SECONDS: ${MERGE_WINDOW_SECONDS:-15}
+      ENABLE_MARKET_WS: ${ENABLE_MARKET_WS:-true}
+      AUTO_MIGRATE: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./data:/data
+    command: ["python", "-m", "app.worker"]
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: copytrade-web:latest
+    container_name: copytrade-web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+      - "${HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

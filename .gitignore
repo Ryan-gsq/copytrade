@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/dev-dist/
+frontend/.vite/
+*.tsbuildinfo
+*.local
+
+# Runtime data & secrets
+.env
+data/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.init.lock
+.secret_key
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

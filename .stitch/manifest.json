@@ -1,0 +1,109 @@
+{
+  "version": "v2-warm-editorial",
+  "project": {
+    "name": "Copytrade 监控台 · Editorial",
+    "id": "4675338059847970667",
+    "resourceName": "projects/4675338059847970667",
+    "webUrl": "https://stitch.withgoogle.com/projects/4675338059847970667"
+  },
+  "designSystem": {
+    "name": "Copytrade 监控台 (Warm Editorial Edition)",
+    "theme": "Warm Editorial",
+    "assetId": "5b999df2031340598a85b1b8e86b83c6",
+    "resourceName": "assets/5b999df2031340598a85b1b8e86b83c6",
+    "colorMode": "LIGHT",
+    "displayFont": "Tiempos Headline / Cormorant Garamond / Noto Serif SC",
+    "baseFont": "Inter / Noto Sans SC",
+    "numericFont": "JetBrains Mono",
+    "localSpec": ".stitch/DESIGN.md",
+    "sourceReference": "/Users/g/Desktop/Workspace/tool_group/gmitm/gmitm.rama/.stitch/DESIGN.md"
+  },
+  "sourceEnvironment": {
+    "label": "郭书勤的MacBook Pro",
+    "environmentId": "81c02ac6-7523-4125-824d-f289290cc0f2",
+    "scratchRoot": "/Users/g/.t3/scratch/copytrade-stitch",
+    "exportsDir": "/Users/g/.t3/scratch/copytrade-stitch/exports",
+    "archivedV1ExportsDir": "/Users/g/.t3/scratch/copytrade-stitch/exports-v1-dark"
+  },
+  "screens": [
+    {
+      "index": "01",
+      "slug": "01-watchlist",
+      "title": "01-关注总览",
+      "screenId": "6956903085514b81a0addc3265c155bf",
+      "deviceType": "DESKTOP",
+      "macPngPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/01-watchlist.png",
+      "macHtmlPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/01-watchlist.html"
+    },
+    {
+      "index": "02",
+      "slug": "02-feed",
+      "title": "02-统一动态时间线",
+      "screenId": "133fb7e9034241bb9eb2a4d256358ee8",
+      "deviceType": "DESKTOP",
+      "macPngPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/02-feed.png",
+      "macHtmlPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/02-feed.html"
+    },
+    {
+      "index": "03",
+      "slug": "03-trader-detail",
+      "title": "03-交易员详情-持仓与出入金",
+      "screenId": "41de2da1855d4aedb2c07973aba8d458",
+      "deviceType": "DESKTOP",
+      "macPngPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/03-trader-detail.png",
+      "macHtmlPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/03-trader-detail.html"
+    },
+    {
+      "index": "03b",
+      "slug": "03b-trader-analytics",
+      "title": "03b-交易员详情-深度分析",
+      "screenId": "123242ea66cf44dca3fb86f12519cb56",
+      "deviceType": "DESKTOP",
+      "macPngPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/03b-trader-analytics.png",
+      "macHtmlPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/03b-trader-analytics.html"
+    },
+    {
+      "index": "04",
+      "slug": "04-discover",
+      "title": "04-发现与关注",
+      "screenId": "ba5875ceb67f47b5989700e4400f4857",
+      "deviceType": "DESKTOP",
+      "macPngPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/04-discover.png",
+      "macHtmlPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/04-discover.html"
+    },
+    {
+      "index": "05",
+      "slug": "05-settings",
+      "title": "05-设置与订阅矩阵",
+      "screenId": "90c43dd3809148c59382635cf942cb85",
+      "deviceType": "DESKTOP",
+      "macPngPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/05-settings.png",
+      "macHtmlPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/05-settings.html"
+    },
+    {
+      "index": "06",
+      "slug": "06-mobile-feed",
+      "title": "06-移动端-动态与提醒",
+      "screenId": "5c5280562cab4d3fa37d442ffbfe9e34",
+      "deviceType": "MOBILE",
+      "macPngPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/06-mobile-feed.png",
+      "macHtmlPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/06-mobile-feed.html"
+    },
+    {
+      "index": "07",
+      "slug": "07-mobile-event-detail",
+      "title": "07-移动端-事件落地详情",
+      "screenId": "42b6ca23cab641ce9dd25a7ad0998e12",
+      "deviceType": "MOBILE",
+      "macPngPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/07-mobile-event-detail.png",
+      "macHtmlPath": "/Users/g/.t3/scratch/copytrade-stitch/exports/07-mobile-event-detail.html"
+    }
+  ],
+  "previousVersion": {
+    "version": "v1-dark",
+    "projectId": "1041178636607712693",
+    "projectName": "Copytrade 监控台",
+    "designSystemAssetId": "cfa66664a67f45b7b2889c1c7c579c45",
+    "macArchivedExportsDir": "/Users/g/.t3/scratch/copytrade-stitch/exports-v1-dark"
+  }
+}

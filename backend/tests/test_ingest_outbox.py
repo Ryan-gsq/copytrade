@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.adapters.base import DeliveryResult, PermanentDeliveryError, TransientDeliveryError
+from app.config import Settings
+from app.domain.types import PositionSnapshotItem, TransferFact
+from app.models import (
+    ActivePosition,
+    ClosedPosition,
+    FeedEvent,
+    NotificationTarget,
+    OutboxTask,
+    Trader,
+    TransferRecord,
+)
+from app.services.ingest import flush_due_merge_windows, ingest_position_snapshot, ingest_transfers
+from app.services.outbox import OutboxDispatcher
+
+
+class _FakeAdapter:
+    def __init__(self, channel: str, mode: str = "ok") -> None:
+        self.channel = channel
+        self.mode = mode
+        self.sent: list[str] = []
+
+    async def send(self, **kwargs: object) -> DeliveryResult:
+        if self.mode == "transient":
+            raise TransientDeliveryError("temp error")
+        if self.mode == "gone":
+            raise PermanentDeliveryError("gone", disable_target=True)
+        self.sent.append(str(kwargs["event_id"]))
+        return DeliveryResult(receipt=f"{self.channel}:ok")
+
+
+def _setup_trader_and_targets(sf: sessionmaker[Session]) -> str:
+    tid = "binance:2001"
+    with sf() as s:
+        s.add(
+            Trader(
+                id=tid,
+                portfolio_id="2001",
+                nickname="林舟",
+                margin_balance="10000",
+                sync_started_at_ms=10_000,
+                initial_sync_done=True,
+                created_at_ms=10_000,
+            )
+        )
+        s.add_all(
+            [
+                NotificationTarget(
+                    id="tgt-tg",
+                    channel="telegram",
+                    label="Telegram 私聊",
+                    destination="12345",
+                    default_position=True,
+                    default_funds=True,
+                    default_risk=True,
+                    created_at_ms=1000,
+                ),
+                NotificationTarget(
+                    id="tgt-pwa",
+                    channel="webpush",
+                    label="iPhone PWA",
+                    destination="https://push.example/sub1",
+                    default_position=True,
+                    default_funds=True,
+                    default_risk=True,
+                    created_at_ms=1000,
+                ),
+            ]
+        )
+        s.commit()
+    return tid
+
+
+def test_initial_sync_quiet_and_merge_window_then_close(session_factory: sessionmaker[Session]) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    # Initial sync (historical=True) with 1 open position -> 0 realtime alerts
+    with session_factory() as s:
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal("1"), Decimal("90000"), Decimal("90000"))],
+            one_way_symbols=set(),
+            at_ms=10_000,
+            historical=True,
+        )
+        assert s.scalars(select(FeedEvent)).all() == []
+
+    # 10 consecutive adds within 15s (across separate sessions simulating restart)
+    for i in range(1, 11):
+        with session_factory() as s:
+            ingest_position_snapshot(
+                s,
+                trader_id=tid,
+                items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal(str(1 + i)), Decimal("90000"), Decimal("91000"), unrealized_pnl=Decimal(str(i * 100)))],
+                one_way_symbols=set(),
+                at_ms=11_000 + i * 1000,
+                historical=False,
+                merge_window_seconds=15,
+            )
+
+    # Not yet flushed before close / timeout
+    with session_factory() as s:
+        assert s.scalars(select(FeedEvent)).all() == []
+
+    # Close at t=22_000 -> flushes merged ADD (count=10) then emits CLOSE
+    with session_factory() as s:
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[],
+            one_way_symbols=set(),
+            at_ms=22_000,
+            historical=False,
+            merge_window_seconds=15,
+        )
+        events = list(s.scalars(select(FeedEvent).order_by(FeedEvent.seq.asc())).all())
+        assert [e.action for e in events] == ["ADD", "CLOSE"]
+        assert events[0].merge_count == 10
+        # Archived to closed_positions with MFE preserved
+        closed = list(s.scalars(select(ClosedPosition)).all())
+        assert len(closed) == 1
+        assert closed[0].mfe_pnl is not None and Decimal(closed[0].mfe_pnl) == Decimal("1000")
+
+    # Reopen BTCUSDT LONG -> fresh lifecycle & reset MFE/MAE
+    with session_factory() as s:
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal("0.5"), Decimal("92000"), Decimal("92000"))],
+            one_way_symbols=set(),
+            at_ms=30_000,
+            historical=False,
+        )
+        pos = s.scalar(select(ActivePosition).where(ActivePosition.symbol == "BTCUSDT"))
+        assert pos is not None and Decimal(pos.mfe_pnl) == Decimal("0")
+
+
+def test_merge_window_timeout_flush(session_factory: sessionmaker[Session]) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    with session_factory() as s:
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOLUSDT", "LONG", Decimal("10"), Decimal("200"), Decimal("200"))],
+            one_way_symbols=set(),
+            at_ms=10_000,
+            historical=True,
+        )
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOLUSDT", "LONG", Decimal("15"), Decimal("200"), Decimal("205"))],
+            one_way_symbols=set(),
+            at_ms=12_000,
+            historical=False,
+            merge_window_seconds=15,
+        )
+        assert flush_due_merge_windows(s, current_ms=26_000) == 0
+        assert flush_due_merge_windows(s, current_ms=27_500) == 1
+        evs = list(s.scalars(select(FeedEvent)).all())
+        assert len(evs) == 1 and evs[0].action == "ADD"
+
+
+@pytest.mark.asyncio
+async def test_transfer_dedup_and_partial_channel_failure(
+    session_factory: sessionmaker[Session], tmp_settings: Settings
+) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    fact = TransferFact(
+        source_id="tx-dup-1",
+        occurred_at_ms=20_000,
+        direction="DEPOSIT",
+        trans_type="LEAD_DEPOSIT",
+        coin="USDT",
+        amount=Decimal("2000"),
+    )
+    # Historical transfer before sync_started_at_ms -> recorded in ledger, 0 events
+    hist_fact = TransferFact(
+        source_id="tx-old-1",
+        occurred_at_ms=5_000,
+        direction="DEPOSIT",
+        trans_type="LEAD_INVEST",
+        coin="USDT",
+        amount=Decimal("10000"),
+    )
+    with session_factory() as s:
+        ingest_transfers(s, trader_id=tid, facts=[hist_fact], historical=False)
+        assert len(s.scalars(select(TransferRecord)).all()) == 1
+        assert len(s.scalars(select(FeedEvent)).all()) == 0
+
+        # Realtime transfer replayed twice -> 1 transfer, 1 event, 2 outbox tasks (TG + PWA)
+        ingest_transfers(
+            s,
+            trader_id=tid,
+            facts=[fact, fact],
+            equity_before_override=Decimal("10000"),
+            floating_pnl_override=Decimal("-720"),
+            in_position_override=True,
+        )
+        ingest_transfers(
+            s,
+            trader_id=tid,
+            facts=[fact],
+            equity_before_override=Decimal("10000"),
+            floating_pnl_override=Decimal("-720"),
+            in_position_override=True,
+        )
+        assert len(s.scalars(select(TransferRecord)).all()) == 2
+        evs = list(s.scalars(select(FeedEvent)).all())
+        assert len(evs) == 1
+        assert evs[0].has_risk is True
+        tasks = list(s.scalars(select(OutboxTask)).all())
+        assert len(tasks) == 2
+
+    tg = _FakeAdapter("telegram", mode="transient")
+    pwa = _FakeAdapter("webpush", mode="ok")
+    disp = OutboxDispatcher(session_factory, tmp_settings, {"telegram": tg, "webpush": pwa})
+    assert await disp.dispatch_one()
+    assert await disp.dispatch_one()
+
+    with session_factory() as s:
+        tg_task = s.scalar(select(OutboxTask).where(OutboxTask.channel == "telegram"))
+        pwa_task = s.scalar(select(OutboxTask).where(OutboxTask.channel == "webpush"))
+        assert tg_task is not None and tg_task.status == "pending" and tg_task.attempts == 1
+        assert pwa_task is not None and pwa_task.status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_webpush_gone_disables_device(session_factory: sessionmaker[Session], tmp_settings: Settings) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    fact = TransferFact("tx-gone", 25_000, "WITHDRAW", "LEAD_WITHDRAW", "USDT", Decimal("100"))
+    with session_factory() as s:
+        ingest_transfers(s, trader_id=tid, facts=[fact])
+    disp = OutboxDispatcher(
+        session_factory,
+        tmp_settings,
+        {"telegram": _FakeAdapter("telegram"), "webpush": _FakeAdapter("webpush", mode="gone")},
+    )
+    while await disp.dispatch_one():
+        pass
+    with session_factory() as s:
+        pwa = s.get(NotificationTarget, "tgt-pwa")
+        assert pwa is not None and pwa.enabled is False
+
+
+def test_underwater_hold_hours_and_reset(session_factory: sessionmaker[Session]) -> None:
+    from app.models import RiskHistory, RiskRule
+
+    tid = _setup_trader_and_targets(session_factory)
+    t0 = 1_700_000_000_000
+    hour = 3_600_000
+    with session_factory() as s:
+        rule = s.get(RiskRule, "rule:underwater_hold_hours")
+        assert rule is not None
+        rule.enabled = True
+        rule.trigger_value = "24"
+        s.commit()
+
+        # Opened underwater for 10h -> no trigger
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("45"), unrealized_pnl=Decimal("-50"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 10 * hour,
+            emit_events=False,
+        )
+        assert len(s.scalars(select(RiskHistory)).all()) == 0
+
+        # Still underwater at 30h -> triggers once
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("44"), unrealized_pnl=Decimal("-60"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 30 * hour,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED"]
+
+        # Turns profitable at 31h -> auto resets to RECOVERED
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("52"), unrealized_pnl=Decimal("20"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 31 * hour,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED", "RECOVERED"]
+
+
+def test_estimated_positions_skip_risk_and_same_side_reopen_resets(session_factory: sessionmaker[Session]) -> None:
+    from app.models import RiskHistory, RiskRule, RiskState
+
+    tid = _setup_trader_and_targets(session_factory)
+    t0 = 1_700_000_000_000
+    hour = 3_600_000
+    with session_factory() as s:
+        lev_rule = s.get(RiskRule, "rule:nominal_leverage")
+        assert lev_rule is not None
+        lev_rule.enabled = True
+        lev_rule.trigger_value = "5"
+        conc_rule = s.get(RiskRule, "rule:concentration_pct")
+        assert conc_rule is not None
+        conc_rule.enabled = True
+        conc_rule.trigger_value = "80"
+        conc_rule.recover_value = "50"
+        s.commit()
+
+        # P0-3: Estimated position (8x notional) must NOT fire confirmed risk alert
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal("1"), Decimal("80000"), Decimal("80000"), is_estimated=True, opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 1000,
+            emit_events=False,
+        )
+        assert s.scalars(select(RiskHistory)).all() == []
+
+        # P1-5: Same-side close + reopen with newer opened_at_ms resets lifecycle & MFE/MAE
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal("0.1"), Decimal("10000"), Decimal("20000"), is_estimated=False, opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 2000,
+            emit_events=False,
+        )
+        pos1 = s.scalar(select(ActivePosition).where(ActivePosition.symbol == "BTCUSDT"))
+        assert pos1 is not None and Decimal(pos1.mfe_pnl) == Decimal("1000")
+        old_lc = pos1.lifecycle_id
+
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal("0.1"), Decimal("20000"), Decimal("19900"), is_estimated=False, opened_at_ms=t0 + 2 * hour)],
+            one_way_symbols=set(),
+            at_ms=t0 + 2 * hour + 1000,
+            emit_events=False,
+        )
+        pos2 = s.scalar(select(ActivePosition).where(ActivePosition.symbol == "BTCUSDT"))
+        assert pos2 is not None and pos2.lifecycle_id != old_lc and Decimal(pos2.mfe_pnl) == Decimal("0")
+
+        # P2-9: Flat snapshot recovers concentration_pct risk state
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[],
+            one_way_symbols=set(),
+            at_ms=t0 + 3 * hour,
+            emit_events=False,
+        )
+        c_state = s.scalar(select(RiskState).where(RiskState.trader_id == tid, RiskState.rule_id == "rule:concentration_pct"))
+        assert c_state is not None and c_state.triggered is False

@@ -1,0 +1,1 @@
+"""Copytrade backend package."""

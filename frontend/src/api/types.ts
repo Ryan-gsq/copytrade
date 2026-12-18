@@ -1,0 +1,516 @@
+export type Topic = 'position' | 'funds' | 'risk';
+export type SyncStatus = 'syncing' | 'healthy' | 'stale' | 'paused';
+export type OverrideState = 'inherit' | 'on' | 'off';
+
+export interface AuthUser {
+  username: string;
+  expires_at: string;
+  session_ttl_days: number;
+  default_password_warning: boolean;
+}
+
+export interface LoginResponse extends AuthUser {
+  access_token: string;
+  token_type: string;
+}
+
+export interface ActivePosition {
+  symbol: string;
+  position_side: 'LONG' | 'SHORT';
+  lifecycle_id: string;
+  quantity: string;
+  entry_price: string;
+  mark_price: string;
+  leverage: string;
+  isolated: boolean;
+  unrealized_pnl: string;
+  unrealized_pnl_pct: string;
+  notional_value: string;
+  is_estimated: boolean;
+  behavior_tags: string[];
+  opened_at: string;
+  updated_at: string;
+  mfe_pct: string;
+  mfe_pnl: string;
+  mfe_at: string;
+  mae_pct: string;
+  mae_pnl: string;
+  mae_at: string;
+}
+
+export interface TraderSummary {
+  id: string;
+  exchange: string;
+  portfolio_id: string;
+  nickname: string;
+  avatar_url: string | null;
+  portfolio_type: string;
+  position_show: boolean;
+  sign_tradfi: boolean;
+  close_lead_count: number;
+  profit_sharing_rate: string;
+  start_time: string | null;
+  margin_balance: string;
+  estimated_balance: string;
+  copy_aum: string;
+  copier_pnl: string;
+  current_copy_count: number;
+  max_copy_count: number;
+  total_copy_count: number;
+  pnl_7d: string;
+  pnl_30d: string;
+  roi_30d: string;
+  mdd_30d: string;
+  win_rate_30d: string;
+  floating_pnl: string;
+  active_position_count: number;
+  nominal_leverage: string;
+  in_position_deposit_ratio_pct: string;
+  sync_status: SyncStatus;
+  paused: boolean;
+  muted: boolean;
+  priority: 'S' | 'A';
+  poll_interval_seconds: number;
+  primary_proxy_id: string;
+  fallback_proxy_ids: string[];
+  active_proxy_name: string;
+  active_proxy_latency_ms: number | null;
+  initial_sync_done: boolean;
+  backfill_progress: string | null;
+  last_trusted_at: string | null;
+  last_event_at: string | null;
+  last_error: string | null;
+  recent_event_title: string | null;
+  recent_event_topics: Topic[];
+  recent_event_at: string | null;
+  has_active_risk: boolean;
+  created_at: string;
+}
+
+export interface TraderDetail extends TraderSummary {
+  description: string | null;
+  positions: ActivePosition[];
+  sampling_note: string;
+}
+
+export interface ClosedPosition {
+  lifecycle_id: string;
+  symbol: string;
+  position_side: 'LONG' | 'SHORT';
+  leverage: string;
+  isolated: boolean;
+  avg_cost: string;
+  avg_close_price: string;
+  max_open_interest: string;
+  closed_volume: string;
+  realized_pnl: string;
+  roi_pct: string;
+  opened_at: string;
+  closed_at: string;
+  mfe_pct: string | null;
+  mfe_pnl: string | null;
+  mae_pct: string | null;
+  mae_pnl: string | null;
+  mfe_capture_ratio: string | null;
+  source?: string;
+  behavior_tags: string[];
+}
+
+export interface OrderRecord {
+  id: string;
+  source_id: string;
+  symbol: string;
+  base_asset: string | null;
+  quote_asset: string | null;
+  side: 'BUY' | 'SELL' | string;
+  position_side: string;
+  order_type: string;
+  executed_qty: string;
+  avg_price: string;
+  quote_value: string;
+  realized_pnl: string;
+  order_time: string;
+  order_update_time: string;
+}
+
+export interface OrdersPage {
+  items: OrderRecord[];
+  total: number;
+  page: number;
+  page_size: number;
+  symbols: string[];
+}
+
+export interface TransferRecord {
+  id: string;
+  source_id: string;
+  occurred_at: string;
+  direction: 'DEPOSIT' | 'WITHDRAW';
+  trans_type: string;
+  coin: string;
+  amount: string;
+  from_account: string | null;
+  to_account: string | null;
+  equity_before: string | null;
+  equity_ratio_pct: string | null;
+  floating_pnl_at_time: string | null;
+  in_position_flag: boolean;
+  context_tags: string[];
+  rule_version: number | null;
+  feed_event_id: string | null;
+}
+
+export interface TransfersPage {
+  items: TransferRecord[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface EquityCashflowPoint {
+  date_utc: string;
+  cumulative_pnl: string;
+  daily_pnl_change?: string;
+  eod_real_balance: string;
+  daily_deposit: string;
+  daily_withdrawal: string;
+  drawdown_from_peak_pct: string;
+  annotation: string | null;
+}
+
+export interface DrawdownZone {
+  start_date: string;
+  end_date: string;
+  trough_date?: string | null;
+  recovered_date?: string | null;
+  max_drawdown_pct: string;
+  label: string;
+}
+
+export interface EquityCashflow {
+  trader_id: string;
+  range: string;
+  timezone?: string;
+  points: EquityCashflowPoint[];
+  drawdown_zones: DrawdownZone[];
+  summary_note: string;
+}
+
+export interface AnalyticsData {
+  trader_id: string;
+  kpis: {
+    cumulative_pnl_30d: string;
+    pnl_7d: string;
+    mdd_30d: string;
+    displayed_roi_30d: string;
+    implied_denominator: string | null;
+    peak_equity: string | null;
+    in_position_deposit_ratio_pct: string;
+    underwater_deposit_ratio_pct?: string;
+    in_position_deposit_count?: number;
+    underwater_deposit_count?: number;
+    averaging_rounds: number;
+    total_copiers_pnl: string;
+    active_copiers_pnl: string;
+    exited_copiers_pnl: string;
+  };
+  locked_denominator: {
+    displayed_roi_pct: string | null;
+    implied_denominator: string | null;
+    peak_equity: string | null;
+    roi_on_peak_pct: string | null;
+    roi_on_deposits_pct: string | null;
+  };
+  cashflow_stats: {
+    total_deposit: string;
+    total_withdrawal: string;
+    net_cashflow: string;
+    underwater_deposit: string;
+    in_position_deposit: string;
+    in_position_deposit_ratio_pct: string;
+    underwater_deposit_ratio_pct?: string;
+    in_position_deposit_count?: number;
+    underwater_deposit_count?: number;
+    averaging_rounds: number;
+  };
+  symbol_pnl: Array<{
+    symbol: string;
+    long_pnl: string;
+    short_pnl: string;
+    net_pnl: string;
+    long_count: number;
+    short_count: number;
+  }>;
+  copyist_cohorts: {
+    total_copiers: number;
+    active_copiers: number;
+    tracked_active_copiers: number;
+    exited_copiers: number;
+    total_copiers_pnl: string;
+    active_copiers_pnl: string;
+    exited_copiers_pnl: string;
+    observation_start_at: string | null;
+    coverage_note: string;
+    cohorts: Array<{
+      label: string;
+      count: number;
+      total_pnl: string;
+      median_roi_pct: string;
+      win_count: number;
+      loss_count: number;
+    }>;
+  };
+  mfe_mae: {
+    sample_count: number;
+    median_mfe_pct: string | null;
+    median_mae_pct: string | null;
+    extreme_mae_pct: string | null;
+    median_capture_ratio_pct: string | null;
+    profit_giveback_pct: string | null;
+    sampling_note: string;
+    groups: Array<{
+      label: string;
+      count: number;
+      avg_mfe_pct: string;
+      avg_mae_pct: string;
+    }>;
+    diagnostics: string[];
+  };
+  entry_hours: {
+    timezone: string;
+    hours: Array<{ hour: number; label: string; count: number }>;
+    total_entries: number;
+    weekday_count: number;
+    weekend_count: number;
+    weekday_pct: string;
+    weekend_pct: string;
+    sessions: Array<{ label: string; start_hour: number; end_hour: number }>;
+  };
+}
+
+export interface DeliveryReceipt {
+  id: string;
+  event_id: string;
+  target_id: string;
+  channel: 'telegram' | 'webpush' | string;
+  target_label: string;
+  status: 'pending' | 'leased' | 'sent' | 'failed' | 'cancelled' | string;
+  attempts: number;
+  max_attempts: number;
+  receipt: string | null;
+  last_error: string | null;
+  next_attempt_at: string | null;
+  sent_at: string | null;
+  created_at: string;
+}
+
+export interface FeedEvent {
+  seq: number;
+  id: string;
+  trader_id: string;
+  trader_name: string;
+  primary_topic: Topic;
+  matched_topics: Topic[];
+  action: string;
+  symbol: string | null;
+  position_side: string | null;
+  title: string;
+  summary: string;
+  merge_count: number;
+  merge_window_seconds: number | null;
+  has_risk: boolean;
+  risk_reason: string | null;
+  rule_version: number | null;
+  payload: Record<string, unknown>;
+  evidence: Record<string, unknown>;
+  occurred_at: string;
+  created_at: string;
+  deliveries: DeliveryReceipt[];
+}
+
+export interface FeedPage {
+  items: FeedEvent[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface EventLanding {
+  event: FeedEvent;
+  trader: TraderSummary | null;
+  current_positions: ActivePosition[];
+  cashflow_profile: {
+    total_deposit?: string;
+    total_withdrawal?: string;
+    net_cashflow?: string;
+    in_position_deposit_ratio_pct?: string;
+    averaging_rounds?: number;
+  };
+}
+
+export interface NotificationTarget {
+  id: string;
+  channel: 'telegram' | 'webpush';
+  label: string;
+  destination_masked: string;
+  enabled: boolean;
+  default_position: boolean;
+  default_funds: boolean;
+  default_risk: boolean;
+  has_custom_token: boolean;
+  user_agent: string | null;
+  last_sent_at: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface MatrixCell {
+  topic: Topic;
+  state: OverrideState;
+  effective: boolean;
+  source: 'global' | 'override';
+}
+
+export interface TargetMatrixRow {
+  target_id: string;
+  channel: string;
+  label: string;
+  enabled: boolean;
+  cells: MatrixCell[];
+}
+
+export interface RiskRule {
+  id: string;
+  trader_id: string | null;
+  metric: string;
+  name: string;
+  description: string;
+  unit: string;
+  comparator: string;
+  trigger_value: string;
+  recover_value: string;
+  enabled: boolean;
+  version: number;
+  updated_at: string;
+}
+
+export interface RiskHistoryItem {
+  id: string;
+  trader_id: string;
+  rule_id: string;
+  rule_name: string;
+  metric: string;
+  scope_key: string;
+  transition: 'TRIGGERED' | 'RECOVERED';
+  observed_value: string;
+  threshold_value: string;
+  unit: string;
+  rule_version: number;
+  feed_event_id: string | null;
+  occurred_at: string;
+}
+
+export interface QuietHours {
+  global_mute: boolean;
+  dnd_enabled: boolean;
+  dnd_start_hhmm: string;
+  dnd_end_hhmm: string;
+  allow_risk_breakthrough: boolean;
+}
+
+export interface ProxyNode {
+  id: string;
+  name: string;
+  protocol: string;
+  host: string | null;
+  port: number | null;
+  username: string | null;
+  has_password: boolean;
+  region: string | null;
+  enabled: boolean;
+  is_builtin: boolean;
+  status: 'online' | 'degraded' | 'circuit_open' | string;
+  latency_ms: number | null;
+  consecutive_failures: number;
+  last_error: string | null;
+  last_checked_at: string | null;
+  bound_trader_count: number;
+}
+
+export interface DiscoverCandidate {
+  portfolio_id: string;
+  nickname: string;
+  avatar_url: string | null;
+  portfolio_type: string;
+  sign_tradfi: boolean;
+  api_key_tag: boolean;
+  roi: string;
+  pnl: string;
+  mdd: string;
+  win_rate: string;
+  copy_aum: string;
+  copier_pnl: string;
+  margin_balance: string | null;
+  current_copy_count: number;
+  max_copy_count: number;
+  start_time: string | null;
+  chart_items: Array<{ t?: number; v: string }>;
+  already_followed: boolean;
+}
+
+export interface DiscoverSearch {
+  items: DiscoverCandidate[];
+  total: number;
+  page: number;
+  page_size: number;
+  mode: 'list' | 'direct';
+}
+
+export interface DiscoverPreview {
+  candidate: DiscoverCandidate;
+  position_show: boolean;
+  close_lead_count: number;
+  profit_sharing_rate: string;
+  description: string | null;
+  aum_multiplier: string | null;
+  in_position_deposit_ratio_pct: string;
+  total_deposit: string;
+  total_withdrawal: string;
+  averaging_rounds: number;
+  recent_transfers: Array<{
+    occurred_at: string;
+    direction: string;
+    trans_type: string;
+    coin: string;
+    amount: string;
+  }>;
+  sample_positions: Array<{
+    symbol: string;
+    position_side: string;
+    quantity: string;
+    entry_price: string;
+    mark_price: string;
+    unrealized_pnl: string;
+    leverage: string;
+  }>;
+}
+
+export interface SystemHealth {
+  status: string;
+  db_ok: boolean;
+  worker_status: string;
+  worker_last_seen: string | null;
+  ws_connected: boolean;
+  watched_traders: number;
+  healthy_traders: number;
+  stale_traders: number;
+  paused_traders: number;
+  proxies_online: number;
+  proxies_total: number;
+  outbox_pending: number;
+  outbox_failed: number;
+  oldest_pending_age_seconds: number | null;
+  recent_failures: DeliveryReceipt[];
+  telegram_env_configured: boolean;
+  vapid_configured: boolean;
+}

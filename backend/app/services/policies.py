@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+import json
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ..domain.types import HysteresisRule, QuietHoursConfig, TargetSubscription, to_decimal
+from ..models import AppSetting, NotificationTarget, RiskRule, SubscriptionOverride
+
+DEFAULT_RISK_RULES: list[dict[str, object]] = [
+    {
+        "id": "rule:underwater_deposit_pct",
+        "metric": "underwater_deposit_pct",
+        "name": "浮亏中大额转入",
+        "description": "持仓处于浮亏状态时，单笔外部转入占划转前权益达到阈值触发（按单笔独立判定）。",
+        "unit": "%",
+        "comparator": "gte",
+        "trigger_value": "10",
+        "recover_value": "0",
+        "enabled": True,
+    },
+    {
+        "id": "rule:nominal_leverage",
+        "metric": "nominal_leverage",
+        "name": "名义杠杆超限",
+        "description": "组合总名义持仓价值除以当前保证金余额达到阈值触发，降至恢复线后重新启用。",
+        "unit": "x",
+        "comparator": "gte",
+        "trigger_value": "5",
+        "recover_value": "4",
+        "enabled": True,
+    },
+    {
+        "id": "rule:drawdown_pct",
+        "metric": "drawdown_pct",
+        "name": "真实回撤超限",
+        "description": "按剔除出入金影响的 TWR 净值相对峰值回撤达到阈值触发，回升至恢复线以内后重新启用。",
+        "unit": "%",
+        "comparator": "gte",
+        "trigger_value": "20",
+        "recover_value": "12",
+        "enabled": True,
+    },
+    {
+        "id": "rule:concentration_pct",
+        "metric": "concentration_pct",
+        "name": "单一品种集中度",
+        "description": "单一合约名义敞口占总名义持仓比例过高时提醒，降至恢复线后重新启用。",
+        "unit": "%",
+        "comparator": "gte",
+        "trigger_value": "70",
+        "recover_value": "50",
+        "enabled": False,
+    },
+    {
+        "id": "rule:underwater_hold_hours",
+        "metric": "underwater_hold_hours",
+        "name": "浮亏扛单超时",
+        "description": "单笔活跃持仓处于浮亏状态且持仓时长超过阈值触发，翻红或平仓后自动复位。",
+        "unit": "h",
+        "comparator": "gte",
+        "trigger_value": "48",
+        "recover_value": "0",
+        "enabled": False,
+    },
+]
+
+QUIET_HOURS_KEY = "quiet_hours"
+
+DEFAULT_QUIET_HOURS: dict[str, object] = {
+    "global_mute": False,
+    "dnd_enabled": False,
+    "dnd_start_hhmm": "23:00",
+    "dnd_end_hhmm": "08:00",
+    "allow_risk_breakthrough": True,
+}
+
+
+def get_quiet_hours_dict(session: Session) -> dict[str, object]:
+    row = session.get(AppSetting, QUIET_HOURS_KEY)
+    if row is None:
+        return dict(DEFAULT_QUIET_HOURS)
+    try:
+        parsed = json.loads(row.value_json)
+        if isinstance(parsed, dict):
+            return {**DEFAULT_QUIET_HOURS, **parsed}
+    except ValueError:
+        pass
+    return dict(DEFAULT_QUIET_HOURS)
+
+
+def load_quiet_hours(session: Session) -> QuietHoursConfig:
+    raw = get_quiet_hours_dict(session)
+    return QuietHoursConfig(
+        global_mute=bool(raw.get("global_mute", False)),
+        dnd_enabled=bool(raw.get("dnd_enabled", False)),
+        dnd_start_hhmm=str(raw.get("dnd_start_hhmm", "23:00")),
+        dnd_end_hhmm=str(raw.get("dnd_end_hhmm", "08:00")),
+        allow_risk_breakthrough=bool(raw.get("allow_risk_breakthrough", True)),
+    )
+
+
+def get_effective_risk_rules(session: Session, trader_id: str) -> dict[str, HysteresisRule]:
+    global_rules = list(session.scalars(select(RiskRule).where(RiskRule.trader_id.is_(None))).all())
+    override_rules = list(session.scalars(select(RiskRule).where(RiskRule.trader_id == trader_id)).all())
+    merged: dict[str, RiskRule] = {r.metric: r for r in global_rules}
+    for r in override_rules:
+        merged[r.metric] = r
+    return {
+        metric: HysteresisRule(
+            rule_id=r.id,
+            name=r.name,
+            metric=r.metric,
+            unit=r.unit,
+            comparator=r.comparator,
+            trigger_value=to_decimal(r.trigger_value),
+            recover_value=to_decimal(r.recover_value),
+            enabled=r.enabled,
+            version=r.version,
+        )
+        for metric, r in merged.items()
+    }
+
+
+def load_target_subscriptions(session: Session, trader_id: str) -> list[TargetSubscription]:
+    targets = list(session.scalars(select(NotificationTarget)).all())
+    overrides = list(
+        session.scalars(select(SubscriptionOverride).where(SubscriptionOverride.trader_id == trader_id)).all()
+    )
+    ov_map: dict[str, dict[str, str]] = {}
+    for ov in overrides:
+        ov_map.setdefault(ov.target_id, {})[ov.topic] = ov.state
+    return [
+        TargetSubscription(
+            target_id=t.id,
+            channel=t.channel,
+            label=t.label,
+            enabled=t.enabled,
+            default_position=t.default_position,
+            default_funds=t.default_funds,
+            default_risk=t.default_risk,
+            overrides=ov_map.get(t.id, {}),
+        )
+        for t in targets
+    ]

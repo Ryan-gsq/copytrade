@@ -1,0 +1,195 @@
+@import "tailwindcss";
+
+@theme {
+  /* Brand & Interactive Accent */
+  --color-coral: #CC785C;
+  --color-coral-active: #A9583E;
+  --color-coral-soft: #F7EAE5;
+
+  /* Surfaces & Structural Hairlines */
+  --color-cream: #FAF9F5;
+  --color-card: #FFFFFF;
+  --color-soft: #F5F0E8;
+  --color-card-cream: #EFE9DE;
+  --color-cream-strong: #E8E0D2;
+  --color-obsidian: #181715;
+  --color-obsidian-elevated: #252320;
+  --color-obsidian-border: #302D29;
+  --color-hairline: #E6DFD8;
+  --color-hairline-soft: #EBE6DF;
+  --color-hairline-dashed: #CFC7BC;
+
+  /* Text Hierarchy */
+  --color-ink: #141413;
+  --color-body-strong: #252523;
+  --color-body: #3D3D3A;
+  --color-muted: #6C6A64;
+  --color-muted-soft: #8E8B82;
+  --color-on-dark: #FAF9F5;
+  --color-on-dark-soft: #A09D96;
+
+  /* Financial & Domain Semantic Colors */
+  --color-profit: #228B67;
+  --color-profit-fill: #E4F5EE;
+  --color-profit-border: #B8E3D3;
+  --color-loss: #C64545;
+  --color-loss-fill: #FAEAEA;
+  --color-loss-border: #EFC6C6;
+  --color-risk: #B87414;
+  --color-risk-dot: #D48A1E;
+  --color-risk-fill: #FBF1DF;
+  --color-risk-border: #EAD0A2;
+  --color-slate-blue: #3B66B0;
+  --color-slate-blue-fill: #EAF0FA;
+  --color-slate-blue-border: #C5D5F0;
+
+  /* Typography */
+  --font-serif: "Cormorant Garamond", "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+  --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: #FAF9F5;
+    color: #3D3D3A;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, .font-editorial {
+    font-family: var(--font-serif);
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    color: #141413;
+  }
+
+  button, a, input, select, textarea {
+    outline-color: #CC785C;
+  }
+}
+
+@layer components {
+  .num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .surface-card {
+    background-color: #FFFFFF;
+    border: 1px solid #E6DFD8;
+    border-radius: 12px;
+  }
+
+  .surface-soft-card {
+    background-color: #F5F0E8;
+    border: 1px solid #E6DFD8;
+    border-radius: 12px;
+  }
+
+  .surface-obsidian {
+    background-color: #181715;
+    color: #FAF9F5;
+    border: 1px solid #2A2724;
+    border-radius: 12px;
+  }
+
+  .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 8px;
+    background-color: #CC785C;
+    color: #FFFFFF;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 140ms ease;
+    cursor: pointer;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background-color: #A9583E;
+  }
+  .btn-primary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 8px;
+    background-color: #FFFFFF;
+    border: 1px solid #E6DFD8;
+    color: #141413;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 140ms ease, border-color 140ms ease;
+    cursor: pointer;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background-color: #F5F0E8;
+    border-color: #D5CCC2;
+  }
+  .btn-secondary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .btn-dark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    height: 34px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background-color: #252320;
+    border: 1px solid #35322D;
+    color: #FAF9F5;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn-dark:hover:not(:disabled) {
+    background-color: #302D29;
+  }
+
+  .input-warm {
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background-color: #FFFFFF;
+    border: 1px solid #E6DFD8;
+    color: #141413;
+    font-size: 13px;
+    transition: border-color 140ms ease;
+  }
+  .input-warm:focus {
+    border-color: #CC785C;
+    outline: none;
+  }
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.animate-pulse-dot {
+  animation: pulse-dot 1.8s ease-in-out infinite;
+}
+
+/* Safe area padding for iOS PWA standalone */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
