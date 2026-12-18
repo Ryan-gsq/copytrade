@@ -73,6 +73,9 @@ services:
       start_period: 10s
 
   worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
     image: copytrade-backend:latest
     container_name: copytrade-worker
     restart: unless-stopped
