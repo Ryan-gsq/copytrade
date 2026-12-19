@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import and_, select
@@ -9,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..db import now_ms
 from ..domain.analytics import (
+    PERFORMANCE_DAYS,
     ClosedPositionRow,
     CopierLifecycleRow,
     DailyPoint,
@@ -24,7 +26,7 @@ from ..domain.analytics import (
     compute_weighted_daily_cashflows,
 )
 from ..domain.identity import is_demo_trader_id
-from ..domain.types import ZERO, d_str, format_tz_label, resolve_tz, to_decimal
+from ..domain.types import ZERO, d_str, format_tz_label, ms_to_utc_date, resolve_tz, to_decimal
 from ..models import (
     ClosedPosition,
     CopyistLifecycle,
@@ -43,7 +45,24 @@ from ..schemas import (
 from ..storage.projections import needs_rebuild
 
 
-def _load_transfer_summary_rows(session: Session, trader_id: str) -> list[TransferSummaryRow]:
+@dataclass(frozen=True)
+class AnalysisWindow:
+    period: str
+    start_ms: int
+    end_ms: int
+
+    @classmethod
+    def ending_on(cls, period: str, last_date: str | None) -> AnalysisWindow:
+        period = period.upper()
+        if period not in PERFORMANCE_DAYS:
+            period = "30D"
+        last = datetime.fromisoformat(last_date or ms_to_utc_date(now_ms())).replace(tzinfo=UTC)
+        end = last + timedelta(days=1)
+        start = end - timedelta(days=PERFORMANCE_DAYS[period])
+        return cls(period, int(start.timestamp() * 1000), int(end.timestamp() * 1000))
+
+
+def _load_transfer_summary_rows(session: Session, trader_id: str, window: AnalysisWindow) -> list[TransferSummaryRow]:
     stmt = (
         select(
             TransferRecord.occurred_at_ms,
@@ -70,7 +89,11 @@ def _load_transfer_summary_rows(session: Session, trader_id: str) -> list[Transf
                 TransferContextProjection.transfer_id == TransferRecord.id,
             ),
         )
-        .where(TransferRecord.trader_id == trader_id)
+        .where(
+            TransferRecord.trader_id == trader_id,
+            TransferRecord.occurred_at_ms >= window.start_ms,
+            TransferRecord.occurred_at_ms < window.end_ms,
+        )
     )
     rows: list[TransferSummaryRow] = []
     for r in session.execute(stmt).all():
@@ -99,8 +122,6 @@ def get_trader_equity_cashflow(
 ) -> EquityCashflowOut:
     """Read stored daily equity & cashflow series, reusing published TWR drawdown when available."""
     tz_label = format_tz_label(resolve_tz(tz))
-    days_map = {"7D": 7, "30D": 30, "90D": 90, "180D": 180}
-    days = days_map.get(range_str.upper(), 30)
     rows = list(
         session.scalars(
             select(DailyEquityCashflow)
@@ -126,52 +147,23 @@ def get_trader_equity_cashflow(
             )
         )
 
-    has_published_eq = not needs_rebuild(session, trader_id, "daily_equity", algorithm_version=1)
-    if is_demo_trader_id(trader_id) or has_published_eq or not raw_all:
-        twr_all = raw_all
+    window = AnalysisWindow.ending_on(range_str, rows[-1].date_utc if rows else None)
+    cutoff = ms_to_utc_date(window.start_ms)
+    first = next((idx for idx, row in enumerate(rows) if row.date_utc >= cutoff), len(rows))
+    sliced_rows = rows[first:]
+    # Use the preceding close as the starting capital, so the first day's change counts.
+    baseline = raw_all[first - 1].cumulative_pnl if first else ZERO
+    needs_twr = first > 0 or (
+        bool(rows) and not is_demo_trader_id(trader_id)
+        and needs_rebuild(session, trader_id, "daily_equity", algorithm_version=1)
+    )
+    if needs_twr:
+        cashflows = compute_weighted_daily_cashflows(_load_transfer_summary_rows(session, trader_id, window))
+        revalued = apply_twr_drawdown(raw_all[max(0, first - 1):], weighted_cashflows=cashflows)
+        domain_pts = revalued[1:] if first else revalued
     else:
-        tr_all = list(session.scalars(select(TransferRecord).where(TransferRecord.trader_id == trader_id)).all())
-        w_cf = compute_weighted_daily_cashflows(
-            [
-                TransferSummaryRow(
-                    occurred_at_ms=tr.occurred_at_ms,
-                    direction=tr.direction,
-                    trans_type=tr.trans_type,
-                    amount=to_decimal(tr.amount),
-                    floating_pnl=None,
-                    in_position=tr.in_position_flag,
-                )
-                for tr in tr_all
-            ]
-        )
-        twr_all = apply_twr_drawdown(raw_all, weighted_cashflows=w_cf)
-
-    if rows:
-        last_dt = datetime.strptime(rows[-1].date_utc, "%Y-%m-%d")
-        cutoff_str = (last_dt - timedelta(days=days - 1)).strftime("%Y-%m-%d")
-        pairs = [(r, pt) for r, pt in zip(rows, twr_all, strict=False) if r.date_utc >= cutoff_str]
-        sliced_rows = [r for r, _ in pairs]
-        domain_pts = [pt for _, pt in pairs]
-    else:
-        sliced_rows = []
-        domain_pts = []
-
-    all_zones = compute_drawdown_zones(twr_all, threshold_pct=Decimal("15"))
-    zones: list[dict[str, str]] = []
-    if domain_pts:
-        vis_dates = [p.date_utc for p in domain_pts]
-        vis_first, vis_last = vis_dates[0], vis_dates[-1]
-        vis_set = set(vis_dates)
-        for z in all_zones:
-            if z["end_date"] < vis_first or z["start_date"] > vis_last:
-                continue
-            sd = z["start_date"] if z["start_date"] >= vis_first else vis_first
-            ed = z["end_date"] if z["end_date"] <= vis_last else vis_last
-            if sd not in vis_set:
-                sd = next((d for d in vis_dates if d >= sd), vis_first)
-            if ed not in vis_set:
-                ed = next((d for d in reversed(vis_dates) if d <= ed), vis_last)
-            zones.append({**z, "start_date": sd, "end_date": ed})
+        domain_pts = raw_all
+    zones = compute_drawdown_zones(domain_pts, threshold_pct=Decimal("15"))
 
     tot_dep = sum((p.daily_deposit for p in domain_pts), ZERO)
     tot_wd = sum((p.daily_withdrawal for p in domain_pts), ZERO)
@@ -186,12 +178,12 @@ def get_trader_equity_cashflow(
     )
     return EquityCashflowOut(
         trader_id=trader_id,
-        range=range_str.upper(),
+        range=window.period,
         timezone=tz_label,
         points=[
             EquityCashflowPointOut(
                 date_utc=r.date_utc,
-                cumulative_pnl=d_str(pt.cumulative_pnl, 2) or "0",
+                cumulative_pnl=d_str(pt.cumulative_pnl - baseline, 2) or "0",
                 daily_pnl_change=d_str(pt.daily_pnl_change, 2) or "0",
                 eod_real_balance=d_str(pt.eod_real_balance, 2) or "0",
                 daily_deposit=d_str(pt.daily_deposit, 2) or "0",
@@ -206,39 +198,57 @@ def get_trader_equity_cashflow(
     )
 
 
-def get_trader_analytics(session: Session, t: Trader, *, tz: str | None = None) -> AnalyticsOut:
-    """Build forensic analytics view for a trader using active `transfer_context` projections."""
-    trader_id = t.id
-    t_rows = _load_transfer_summary_rows(session, trader_id)
-    closed = list(
-        session.scalars(
-            select(ClosedPosition).where(
-                ClosedPosition.trader_id == trader_id,
-                ClosedPosition.source != "snapshot_lifecycle",
-            )
-        ).all()
-    )
-    daily = list(session.scalars(select(DailyEquityCashflow).where(DailyEquityCashflow.trader_id == trader_id)).all())
-    copiers = list(session.scalars(select(CopyistLifecycle).where(CopyistLifecycle.trader_id == trader_id)).all())
+def _period_performance(t: Trader, period: str) -> dict[str, Decimal]:
+    """Use only metrics from the requested Binance window, including pre-upgrade caches."""
+    try:
+        cache = json.loads(t.performance_json or "{}")
+    except ValueError:
+        cache = {}
+    raw = cache.get(period) if isinstance(cache, dict) else None
+    data = {}
+    if period == "30D":
+        data = {"pnl": to_decimal(t.pnl_30d), "roi": to_decimal(t.roi_30d), "mdd": to_decimal(t.mdd_30d)}
+    elif period == "7D":
+        data = {"pnl": to_decimal(t.pnl_7d)}
+    if isinstance(raw, dict) and raw.get("timeRange", period) == period:
+        for key in ("pnl", "roi", "mdd", "copierPnl"):
+            if raw.get(key) not in (None, ""):
+                data[key] = to_decimal(raw[key])
+    return data
 
-    cf_stats = compute_in_position_deposit_stats(t_rows)
-    peak_bal = max((to_decimal(d.eod_real_balance) for d in daily), default=to_decimal(t.margin_balance))
-    raw_pnl_30d = to_decimal(t.pnl_30d)
-    raw_roi_30d = to_decimal(t.roi_30d)
-    if t.performance_json:
-        try:
-            pj = json.loads(t.performance_json)
-            p30 = pj.get("30D") if isinstance(pj, dict) else None
-            if isinstance(p30, dict):
-                if p30.get("pnl") not in (None, ""):
-                    raw_pnl_30d = to_decimal(p30["pnl"])
-                if p30.get("roi") not in (None, ""):
-                    raw_roi_30d = to_decimal(p30["roi"])
-        except ValueError:
-            pass
+
+def get_trader_analytics(
+    session: Session, t: Trader, *, range_str: str = "30D", tz: str | None = None,
+) -> AnalyticsOut:
+    trader_id = t.id
+    daily = list(session.execute(
+        select(DailyEquityCashflow.date_utc, DailyEquityCashflow.eod_real_balance)
+        .where(DailyEquityCashflow.trader_id == trader_id)
+        .order_by(DailyEquityCashflow.date_utc)
+    ))
+    window = AnalysisWindow.ending_on(range_str, daily[-1].date_utc if daily else None)
+    cutoff = ms_to_utc_date(window.start_ms)
+    peak_bal = max((to_decimal(d.eod_real_balance) for d in daily if d.date_utc >= cutoff), default=ZERO)
+    cf_stats = compute_in_position_deposit_stats(_load_transfer_summary_rows(session, trader_id, window))
+    closed = session.scalars(
+        select(ClosedPosition).where(
+            ClosedPosition.trader_id == trader_id,
+            ClosedPosition.source != "snapshot_lifecycle",
+            ClosedPosition.closed_at_ms >= window.start_ms,
+            ClosedPosition.closed_at_ms < window.end_ms,
+        )
+    )
+    copiers = session.scalars(
+        select(CopyistLifecycle).where(
+            CopyistLifecycle.trader_id == trader_id,
+            CopyistLifecycle.entry_time_ms >= window.start_ms,
+            CopyistLifecycle.entry_time_ms < window.end_ms,
+        )
+    )
+    performance = _period_performance(t, window.period)
     locked = compute_locked_denominator_roi(
-        pnl_30d=raw_pnl_30d,
-        displayed_roi_pct=raw_roi_30d,
+        pnl=performance.get("pnl"),
+        displayed_roi_pct=performance.get("roi"),
         current_balance=to_decimal(t.margin_balance),
         peak_balance=peak_bal,
         total_deposits=to_decimal(cf_stats["total_deposit"]),
@@ -269,18 +279,15 @@ def get_trader_analytics(session: Session, t: Trader, *, tz: str | None = None) 
     ]
     cohorts = aggregate_copyist_cohorts(
         rows=cp_rows,
-        now_ms=now_ms(),
+        end_ms=window.end_ms,
+        days=PERFORMANCE_DAYS[window.period],
         observation_start_ms=t.copier_observation_start_ms,
-        exchange_total_copier_pnl=to_decimal(t.copier_pnl),
-        exchange_current_copy_count=t.current_copy_count,
-        exchange_total_copy_count=t.total_copy_count,
     )
 
     kpis = {
-        "cumulative_pnl_30d": t.pnl_30d,
-        "pnl_7d": t.pnl_7d,
-        "mdd_30d": t.mdd_30d,
-        "displayed_roi_30d": t.roi_30d,
+        "cumulative_pnl": d_str(performance.get("pnl"), 2),
+        "mdd": d_str(performance.get("mdd"), 2),
+        "displayed_roi": locked["displayed_roi_pct"],
         "implied_denominator": locked["implied_denominator"],
         "peak_equity": locked["peak_equity"],
         "in_position_deposit_ratio_pct": cf_stats["in_position_deposit_ratio_pct"],
@@ -288,18 +295,17 @@ def get_trader_analytics(session: Session, t: Trader, *, tz: str | None = None) 
         "in_position_deposit_count": cf_stats["in_position_deposit_count"],
         "underwater_deposit_count": cf_stats["underwater_deposit_count"],
         "averaging_rounds": cf_stats["averaging_rounds"],
-        "total_copiers_pnl": cohorts["total_copiers_pnl"],
-        "active_copiers_pnl": cohorts["active_copiers_pnl"],
-        "exited_copiers_pnl": cohorts["exited_copiers_pnl"],
+        "total_copiers_pnl": d_str(performance.get("copierPnl"), 2),
     }
 
     return AnalyticsOut(
         trader_id=trader_id,
+        range=window.period,
         kpis=kpis,
         locked_denominator=locked,
         cashflow_stats=cf_stats,
         symbol_pnl=aggregate_symbol_pnl(c_rows),
         copyist_cohorts=cohorts,
         mfe_mae=aggregate_mfe_mae(c_rows),
-        entry_hours=aggregate_entry_hours(c_rows, tz_name=tz),
+        entry_hours=aggregate_entry_hours([c for c in c_rows if c.opened_at_ms >= window.start_ms], tz_name=tz),
     )

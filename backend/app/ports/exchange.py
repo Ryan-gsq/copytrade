@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any, Protocol
 
 from ..domain.identity import PortfolioKey
+from ..domain.position_risk import Schedules
 from ..domain.types import PositionSnapshotItem, TransferFact
 
 
@@ -74,6 +75,8 @@ class ExchangeAdapter(Protocol):
     ) -> tuple[list[dict[str, Any]], int, int]: ...
 
     async def get_detail(self, portfolio_id: str, *, proxy_url: str | None = None) -> tuple[dict[str, Any], int]: ...
+
+    async def get_maintenance_schedules(self, *, proxy_url: str | None = None) -> tuple[Schedules, int]: ...
 
     async def get_performance(
         self, portfolio_id: str, *, time_range: str = "30D", proxy_url: str | None = None

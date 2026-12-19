@@ -146,6 +146,14 @@ class Observation(Base):
     )
 
 
+class MaintenanceSchedule(Base):
+    __tablename__ = "maintenance_schedules"
+
+    symbol: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tiers_json: Mapped[str] = mapped_column(Text, nullable=False)
+    fetched_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class ActivePosition(Base):
     __tablename__ = "active_positions"
 
@@ -156,6 +164,7 @@ class ActivePosition(Base):
     lifecycle_id: Mapped[str] = mapped_column(String(128), nullable=False)
     quantity: Mapped[str] = mapped_column(String(48), nullable=False)
     entry_price: Mapped[str] = mapped_column(String(48), nullable=False)
+    entry_notional_pct: Mapped[str | None] = mapped_column(String(48), nullable=True)
     mark_price: Mapped[str] = mapped_column(String(48), nullable=False)
     leverage: Mapped[str] = mapped_column(String(16), nullable=False, default="1")
     isolated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

@@ -14,9 +14,9 @@ from sqlalchemy.orm import Session
 from ..db import now_ms
 from ..domain.analytics import TransferSummaryRow, compute_in_position_deposit_stats
 from ..domain.types import d_str, ms_to_iso, to_decimal
-from ..models import ActivePosition, AdminSession, FeedEvent, OutboxTask, Trader, TransferRecord
+from ..models import AdminSession, FeedEvent, OutboxTask, Trader, TransferRecord
 from ..schemas import EventLandingOut, FeedEventOut, FeedPageOut
-from ..services.presenter import feed_event_to_out, position_to_out, trader_to_summary
+from ..services.presenter import feed_event_to_out, portfolio_positions, trader_to_summary
 from .deps import get_db, require_admin, require_admin_short
 
 router = APIRouter(tags=["feed"])
@@ -200,6 +200,7 @@ async def stream_events(
 async def stream_prices(
     request: Request,
     symbols: str = Query(default="", description="Comma-separated symbols, e.g. BTCUSDT,SOXLUSDT"),
+    trader_id: str | None = None,
     admin_id: str = Depends(require_admin_short),
 ) -> StreamingResponse:
     wanted = list(dict.fromkeys(s.strip().upper() for s in symbols.split(",") if s.strip()))
@@ -244,10 +245,17 @@ async def stream_prices(
                                 if qt > 0:
                                     quote_times.append(qt)
                 eff_ts = max(quote_times) if quote_times else now_ms()
-                yield (
-                    f"event: prices\ndata: "
-                    f"{json.dumps({'prices': payload_prices, 'ts': eff_ts, 'connected': bool(payload_prices), 'source': source})}\n\n"
-                )
+                payload: dict[str, Any] = {
+                    "prices": payload_prices, "ts": eff_ts, "connected": bool(payload_prices), "source": source,
+                }
+                if trader_id and payload_prices:
+                    with sf() as session:
+                        trader = session.get(Trader, trader_id)
+                        if trader is not None and not trader.paused:
+                            equity, positions = portfolio_positions(session, trader, payload_prices)
+                            payload["equity"] = d_str(equity, 2)
+                            payload["positions"] = [p.model_dump() for p in positions]
+                yield f"event: prices\ndata: {json.dumps(payload)}\n\n"
                 await asyncio.sleep(1.0)
         finally:
             _release_sse_slot(counts, admin_id)
@@ -275,13 +283,7 @@ def get_event_landing(
     ev_out = _attach_deliveries(session, [ev])[0]
     trader = session.get(Trader, ev.trader_id)
     trader_out = trader_to_summary(session, trader) if trader is not None else None
-    positions = list(
-        session.scalars(
-            select(ActivePosition)
-            .where(ActivePosition.trader_id == ev.trader_id)
-            .order_by(ActivePosition.symbol.asc())
-        ).all()
-    )
+    positions = portfolio_positions(session, trader)[1] if trader is not None else []
     transfers = list(session.scalars(select(TransferRecord).where(TransferRecord.trader_id == ev.trader_id)).all())
     cf = compute_in_position_deposit_stats(
         [
@@ -299,6 +301,6 @@ def get_event_landing(
     return EventLandingOut(
         event=ev_out,
         trader=trader_out,
-        current_positions=[position_to_out(p) for p in positions],
+        current_positions=positions,
         cashflow_profile=cf,
     )

@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ..adapters.market_ws import MarkPriceCache
 from ..config import Settings
 from ..db import immediate_transaction, now_ms
-from ..domain.analytics import TransferSummaryRow, build_daily_equity_series
+from ..domain.analytics import PERFORMANCE_DAYS, TransferSummaryRow, build_daily_equity_series
 from ..domain.engine import compute_mfe_capture_ratio, evaluate_transfer_context, update_mfe_mae
 from ..domain.identity import is_demo_trader_id
 from ..domain.replay import reconstruct_hidden_positions, replay_position_at_time
@@ -30,13 +30,20 @@ from ..models import (
     ActivePosition,
     ClosedPosition,
     DailyEquityCashflow,
+    MaintenanceSchedule,
     OrderRecord,
     ProjectionRun,
     Trader,
     TransferContextProjection,
     TransferRecord,
 )
-from ..ports.exchange import ExchangeAdapter, RateLimitError, RegionBlockedError, SourceUnavailableError
+from ..ports.exchange import (
+    ExchangeAdapter,
+    ExchangeError,
+    RateLimitError,
+    RegionBlockedError,
+    SourceUnavailableError,
+)
 from ..security import sanitize_log_text
 from ..storage.dialect import insert_or_ignore
 from ..storage.progress import (
@@ -93,6 +100,30 @@ class CollectorService:
         self._binance = binance
         self._market = market_cache
         self._secret_key = settings.resolved_secret_key()
+        self._next_schedule_refresh_ms = 0
+
+    async def _refresh_maintenance_schedules(self, trader_id: str) -> None:
+        # The public response covers every symbol. Refresh once per worker, outside the position transaction.
+        ts = now_ms()
+        if ts < self._next_schedule_refresh_ms:
+            return
+        self._next_schedule_refresh_ms = ts + 60_000
+        try:
+            schedules, _, _ = await self._call_with_failover(
+                trader_id, lambda p: self._binance.get_maintenance_schedules(proxy_url=p.url),
+            )
+            with self._sf() as session, immediate_transaction(session):
+                existing = {row.symbol: row for row in session.scalars(select(MaintenanceSchedule))}
+                for symbol, tiers in schedules.items():
+                    row = existing.get(symbol)
+                    if row is None:
+                        row = MaintenanceSchedule(symbol=symbol)
+                        session.add(row)
+                    row.tiers_json = json.dumps(tiers, default=str)
+                    row.fetched_at_ms = ts
+            self._next_schedule_refresh_ms = ts + 3_600_000
+        except Exception as exc:
+            logger.warning("Maintenance schedule refresh failed: %s", type(exc).__name__)
 
     async def _call_with_failover(
         self,
@@ -244,12 +275,6 @@ class CollectorService:
             detail, _, _ = await self._call_with_failover(
                 trader_id, lambda p: self._binance.get_detail(portfolio_id, proxy_url=p.url)
             )
-            perf_30, _, _ = await self._call_with_failover(
-                trader_id, lambda p: self._binance.get_performance(portfolio_id, time_range="30D", proxy_url=p.url)
-            )
-            perf_7, _, _ = await self._call_with_failover(
-                trader_id, lambda p: self._binance.get_performance(portfolio_id, time_range="7D", proxy_url=p.url)
-            )
             chart_rows, _, _ = await self._call_with_failover(
                 trader_id, lambda p: self._binance.get_chart_data(portfolio_id, data_type="PNL", time_range="180D", proxy_url=p.url)
             )
@@ -260,6 +285,21 @@ class CollectorService:
                     record_sync_failure(session, trader_id, "detail", "live", error_code=type(exc).__name__)
                 t = session.get(Trader, trader_id)
                 return (bool(t.position_show) if t else True), False
+
+        performance: dict[str, dict[str, Any]] = {}
+        for period in PERFORMANCE_DAYS:
+            async def fetch_performance(proxy: ResolvedProxy, period: str = period) -> tuple[dict[str, Any], int]:
+                return await self._binance.get_performance(portfolio_id, time_range=period, proxy_url=proxy.url)
+
+            try:
+                data, _, _ = await self._call_with_failover(trader_id, fetch_performance)
+            except ExchangeError as exc:
+                logger.warning("Performance refresh failed for %s: %s", period, type(exc).__name__)
+                if isinstance(exc, RateLimitError):
+                    break
+                continue
+            if data.get("timeRange", period) == period and all(data.get(k) not in (None, "") for k in ("pnl", "roi")):
+                performance[period] = data
 
         ts = now_ms()
         pos_show = bool(detail.get("positionShow", True))
@@ -287,26 +327,27 @@ class CollectorService:
             prev_start_time = t.start_time_ms
             if detail.get("startTime"):
                 t.start_time_ms = int(detail["startTime"])
-            t.margin_balance = d_str(to_decimal(detail.get("marginBalance")), 2) or t.margin_balance
+            t.margin_balance = d_str(to_decimal(detail.get("marginBalance")), 2) or "0"
+            t.estimated_balance = t.margin_balance
             t.copy_aum = d_str(to_decimal(detail.get("copyAum") or detail.get("aumAmount")), 2) or t.copy_aum
             t.copier_pnl = d_str(to_decimal(detail.get("copierPnl")), 2) or t.copier_pnl
             t.current_copy_count = int(detail.get("currentCopyCount") or 0)
             t.max_copy_count = int(detail.get("finalEffectiveMaxCopyCount") or detail.get("maxCopyCount") or 0)
             t.total_copy_count = int(detail.get("totalCopyCount") or 0)
-            if perf_30:
+            if perf_30 := performance.get("30D"):
                 t.pnl_30d = d_str(to_decimal(perf_30.get("pnl")), 2) or t.pnl_30d
                 t.roi_30d = d_str(to_decimal(perf_30.get("roi")), 2) or t.roi_30d
                 t.mdd_30d = d_str(to_decimal(perf_30.get("mdd")), 2) or t.mdd_30d
                 t.win_rate_30d = d_str(to_decimal(perf_30.get("winRate")), 2) or t.win_rate_30d
-            if perf_7:
+            if perf_7 := performance.get("7D"):
                 t.pnl_7d = d_str(to_decimal(perf_7.get("pnl")), 2) or t.pnl_7d
             # Preserve previous chart_pnl when upstream temporarily returns an empty list
             effective_chart = chart_rows if chart_rows else (prev_perf.get("chart_pnl") or [])
             has_chart = bool(effective_chart)
             t.performance_json = json.dumps(
                 {
-                    "30D": perf_30 or prev_perf.get("30D") or {},
-                    "7D": perf_7 or prev_perf.get("7D") or {},
+                    **prev_perf,
+                    **performance,
                     "chart_pnl": effective_chart,
                 },
                 default=str,
@@ -323,6 +364,7 @@ class CollectorService:
         return pos_show, True
 
     async def _sync_positions(self, trader_id: str, portfolio_id: str, *, pos_show: bool, historical: bool) -> bool:
+        await self._refresh_maintenance_schedules(trader_id)
         ts = now_ms()
         untrusted_syms: set[str] = set()
         orders_dicts: list[dict[str, Any]] | None = None

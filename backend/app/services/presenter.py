@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import func, select
@@ -12,6 +13,7 @@ from ..domain.analytics import (
 )
 from ..domain.engine import resolve_effective_topic
 from ..domain.types import ZERO, TargetSubscription, Topic, d_str, ms_to_iso, to_decimal
+from ..domain.valuation import position_roe_pct
 from ..models import (
     ActivePosition,
     ClosedPosition,
@@ -45,6 +47,7 @@ from ..schemas import (
 )
 from ..security import mask_secret
 from .policies import get_effective_risk_rules
+from .position_risk import ValuedPosition, snapshot_equity, value_portfolio
 
 
 def _json_list(raw: str | None) -> list[Any]:
@@ -67,19 +70,28 @@ def _json_dict(raw: str | None) -> dict[str, Any]:
         return {}
 
 
-def position_to_out(p: ActivePosition) -> ActivePositionOut:
+def portfolio_positions(
+    session: Session, trader: Trader, prices: dict[str, str] | None = None,
+) -> tuple[Decimal, list[ActivePositionOut]]:
+    equity, positions = value_portfolio(session, trader, prices)
+    return equity, [_position_to_out(p) for p in positions]
+
+
+def _position_to_out(value: ValuedPosition) -> ActivePositionOut:
+    p, pos, pnl = value.row, value.exposure, value.pnl
     return ActivePositionOut(
         symbol=p.symbol,
         position_side=p.position_side,
         lifecycle_id=p.lifecycle_id,
         quantity=p.quantity,
         entry_price=p.entry_price,
-        mark_price=p.mark_price,
+        mark_price=d_str(pos.mark) or "0",
         leverage=p.leverage,
         isolated=p.isolated,
-        unrealized_pnl=p.unrealized_pnl,
-        unrealized_pnl_pct=p.unrealized_pnl_pct,
-        notional_value=p.notional_value,
+        unrealized_pnl=d_str(pnl, 4) or "0",
+        unrealized_pnl_pct=d_str(position_roe_pct(pnl, pos.quantity, pos.mark, to_decimal(p.leverage)), 2) or "0",
+        notional_value=d_str(pos.quantity * pos.mark, 2) or "0",
+        **value.fields,
         is_estimated=p.is_estimated,
         behavior_tags=[str(x) for x in _json_list(p.behavior_tags_json)],
         opened_at=ms_to_iso(p.opened_at_ms) or "",
@@ -217,7 +229,7 @@ def build_trader_summary(
 ) -> TraderSummaryOut:
     fpnl = sum((to_decimal(p.unrealized_pnl) for p in positions), ZERO)
     notional = sum((to_decimal(p.notional_value) for p in positions), ZERO)
-    margin = to_decimal(t.margin_balance)
+    margin = snapshot_equity(t)
     lev = (notional / margin) if margin > ZERO else ZERO
     cf = compute_in_position_deposit_stats(transfer_rows)
 
@@ -234,7 +246,7 @@ def build_trader_summary(
         profit_sharing_rate=t.profit_sharing_rate,
         start_time=ms_to_iso(t.start_time_ms),
         margin_balance=t.margin_balance,
-        estimated_balance=t.estimated_balance,
+        estimated_balance=d_str(margin, 2) or "0",
         copy_aum=t.copy_aum,
         copier_pnl=t.copier_pnl,
         current_copy_count=t.current_copy_count,

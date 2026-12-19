@@ -11,6 +11,7 @@ import type {
   NotificationTarget,
   OrdersPage,
   OverrideState,
+  PerformanceRange,
   ProxyNode,
   QuietHours,
   RiskHistoryItem,
@@ -102,7 +103,7 @@ export const api = {
   ) => request<TraderSummary>(`/api/traders/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   unfollowTrader: (id: string) => request<{ ok: boolean }>(`/api/traders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   refreshTrader: (id: string) => request<{ ok: boolean }>(`/api/traders/${encodeURIComponent(id)}/refresh`, { method: 'POST' }),
-  getEquityCashflow: (id: string, range = '30D', tz?: string) => {
+  getEquityCashflow: (id: string, range: PerformanceRange = '30D', tz?: string) => {
     const sp = new URLSearchParams({ range });
     if (tz) sp.set('tz', tz);
     return request<EquityCashflow>(`/api/traders/${encodeURIComponent(id)}/equity-cashflow?${sp.toString()}`);
@@ -124,9 +125,10 @@ export const api = {
     if (params.page_size) sp.set('page_size', String(params.page_size));
     return request<TransfersPage>(`/api/traders/${encodeURIComponent(id)}/transfers?${sp.toString()}`);
   },
-  getAnalytics: (id: string, tz?: string) => {
-    const q = tz ? `?tz=${encodeURIComponent(tz)}` : '';
-    return request<AnalyticsData>(`/api/traders/${encodeURIComponent(id)}/analytics${q}`);
+  getAnalytics: (id: string, range: PerformanceRange = '30D', tz?: string) => {
+    const sp = new URLSearchParams({ range });
+    if (tz) sp.set('tz', tz);
+    return request<AnalyticsData>(`/api/traders/${encodeURIComponent(id)}/analytics?${sp}`);
   },
   getRiskHistory: (id: string) => request<RiskHistoryItem[]>(`/api/traders/${encodeURIComponent(id)}/risk-history`),
   getTraderSubscriptions: (id: string) =>

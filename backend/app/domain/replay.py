@@ -8,6 +8,9 @@ from typing import Any
 from .engine import ExistingPositionState, PositionDelta, diff_positions, normalize_positions
 from .types import ZERO, EventAction, NormalizedPosition, PositionSnapshotItem, to_decimal
 
+# Binance position timestamps can lag their corresponding fills by one millisecond.
+_POSITION_LAG_MS = 1
+
 
 def _order_sort_key(o: dict[str, Any]) -> tuple[int, int, int, int]:
     ut = int(o.get("order_update_time_ms") or 0)
@@ -155,10 +158,8 @@ def reconstruct_hidden_positions(
       1. When order history covers the clean lifecycle anchor, ALWAYS use the replayed moving-average
          `avg_entry` (live entryPrice) instead of `position-history.avgCost` (cumulative mean of all
          buy fills ignoring partial closes).
-      2. For one-way (`BOTH`) positions, if an anchor close timestamp is straddled by a flip order
-         (`order_time_ms <= close <= order_update_time_ms`) or equals an adjacent lifecycle boundary,
-         walk back to the nearest clean non-straddled `opened_at_ms` inside order coverage and replay
-         from zero.
+      2. For one-way (`BOTH`) positions, walk back only through adjacent lifecycles linked by
+         an order spanning both the previous close and the next open, including same-ms flips.
       3. Never fabricate positions from arbitrary 25% guesses or truncated history when orders don't
          cover the anchor; report affected symbols via `untrusted_out` so callers keep the last trusted
          position state instead of falsely deleting it.
@@ -192,47 +193,24 @@ def reconstruct_hidden_positions(
     one_way: set[str] = set()
     all_symbols = sorted(set(pc_by_symbol) | set(orders_by_sym))
 
-    def _straddles(sym_orders: list[dict[str, Any]], ts_ms: int) -> bool:
-        for o in sym_orders:
-            ut = int(o.get("order_update_time_ms") or 0)
-            ot = int(o.get("order_time_ms") or ut)
-            if ot <= ts_ms <= ut:
-                return True
-        return False
-
-    def _walk_back_clean_open(
-        sym_orders: list[dict[str, Any]],
-        sym_wins: list[tuple[int, int, str]],
-        start_ms: int,
-    ) -> int:
-        # Walk backwards across contiguous flip lifecycles or straddling orders
-        ordered_wins = sorted(sym_wins, key=lambda w: (w[1], w[0]))
-        cur = start_ms
-        for _ in range(len(ordered_wins) + 1):
-            prev = [
-                w
-                for w in ordered_wins
-                if w[0] < cur
-                and (
-                    w[1] == cur
-                    or (
-                        w[1] < cur
-                        and any(
-                            int(o.get("order_time_ms") or o.get("order_update_time_ms") or 0)
-                            <= w[1]
-                            < int(o.get("order_update_time_ms") or 0)
-                            for o in sym_orders
-                        )
-                    )
-                )
-            ]
-            if not prev:
+    def _closing_fill_index(
+        sym_orders: list[dict[str, Any]], closed_ms: int, closed_side: str, next_open_ms: int,
+    ) -> int | None:
+        closing_side = "BUY" if closed_side.upper() == "SHORT" else "SELL"
+        earliest_update = closed_ms - _POSITION_LAG_MS if closed_ms == next_open_ms else next_open_ms
+        for index in range(len(sym_orders) - 1, -1, -1):
+            order = sym_orders[index]
+            updated = int(order.get("order_update_time_ms") or 0)
+            if updated < earliest_update:
                 break
-            cand = prev[-1][0]
-            if oldest_order_ms is not None and cand < oldest_order_ms:
-                break
-            cur = cand
-        return cur
+            if (
+                int(order.get("order_time_ms") or updated) <= closed_ms
+                and str(order.get("side") or "").upper() == closing_side
+                and str(order.get("position_side") or "BOTH").upper() == "BOTH"
+                and to_decimal(order.get("executed_qty")) > ZERO
+            ):
+                return index
+        return None
 
     for sym in all_symbols:
         sym_orders = orders_by_sym.get(sym, [])
@@ -341,32 +319,36 @@ def reconstruct_hidden_positions(
 
         # One-way mode (positionSide == BOTH)
         pc = pcs[0] if pcs else None
-        walked_back_start = False
-        if pc is not None:
-            raw_anchor = int(pc.get("opened") or 0)
-            if raw_anchor > 0 and sym_wins:
-                walked = _walk_back_clean_open(sym_orders, sym_wins, raw_anchor)
-                anchor = walked
-                walked_back_start = walked < raw_anchor
-            else:
-                anchor = raw_anchor
-            strict_gt = False
-        else:
-            last_close = max(int(closed_sym.get(sym, 0)), sym_wins[-1][1] if sym_wins else 0)
-            if last_close > 0 and sym_wins and _straddles(sym_orders, last_close):
-                matching = [w for w in sym_wins if w[1] == last_close]
-                base_open = matching[0][0] if matching else sym_wins[-1][0]
-                walked = _walk_back_clean_open(sym_orders, sym_wins, base_open)
-                if oldest_order_ms is None or oldest_order_ms <= walked:
-                    anchor = walked
-                    strict_gt = False
-                    walked_back_start = True
-                else:
-                    anchor = last_close
-                    strict_gt = True
-            else:
-                anchor = last_close
-                strict_gt = True
+        last_close = max(int(closed_sym.get(sym, 0)), sym_wins[-1][1] if sym_wins else 0)
+        anchor = int(pc.get("opened") or 0) if pc else last_close
+        anchor_side = str(pc.get("side") or "").upper() if pc else ""
+        closing_fills: set[int] = set()
+        for opened_ms, closed_ms, closed_side in reversed(sym_wins):
+            if closed_ms > anchor or (not closing_fills and closed_ms != last_close):
+                break
+            # A late fill from an older cycle cannot bridge a gap to a later opening.
+            closing_index = _closing_fill_index(sym_orders, closed_ms, closed_side, anchor)
+            if closing_index is None:
+                break
+            if oldest_order_ms is not None and opened_ms < oldest_order_ms:
+                # A delayed close cannot be split into close and reversal without the opening fills.
+                updated_ms = int(sym_orders[closing_index].get("order_update_time_ms") or 0)
+                if updated_ms > closed_ms or pc or closing_fills:
+                    anchor = opened_ms
+                    if untrusted_out is not None:
+                        untrusted_out.add(sym)
+                break
+            closing_fills.add(closing_index)
+            anchor = opened_ms
+            anchor_side = closed_side.upper()
+
+        start_ms = anchor + 1 if pc is None and not closing_fills else anchor
+        # Never extend the opening boundary into an earlier confirmed close.
+        early_fill_ms = anchor - _POSITION_LAG_MS
+        opening_side = "BUY" if anchor_side == "LONG" else "SELL"
+        allow_early_open = bool(anchor_side) and last_close != early_fill_ms and all(
+            closed != early_fill_ms for _, closed, _ in sym_wins
+        )
 
         # For a brand-new symbol (pc is None and anchor == 0), still replay; truncated guard runs below.
         orders_cover_anchor = (
@@ -381,9 +363,13 @@ def reconstruct_hidden_positions(
         replayed_any = False
 
         if orders_cover_anchor and (pc is not None or anchor > 0 or sym_orders):
-            for o in sym_orders:
+            for index, o in enumerate(sym_orders):
                 ut = int(o.get("order_update_time_ms") or 0)
-                if (strict_gt and ut <= anchor) or (not strict_gt and ut < anchor):
+                if ut < start_ms and not (
+                    allow_early_open and ut == early_fill_ms
+                    and str(o.get("side") or "").upper() == opening_side
+                    and to_decimal(o.get("realized_pnl")) == ZERO
+                ):
                     continue
                 q = to_decimal(o.get("executed_qty"))
                 p = to_decimal(o.get("avg_price"))
@@ -394,6 +380,10 @@ def reconstruct_hidden_positions(
                 replayed_any = True
                 delta = q if str(o.get("side") or "BUY").upper() == "BUY" else -q
                 new_net, avg_entry = _apply_fill(net_signed, avg_entry, delta, p)
+                # A confirmed close discards any same-side residue from missing fills.
+                # Only the excess of a reversal can survive in the fill's direction.
+                if index in closing_fills and new_net * delta < ZERO:
+                    new_net = ZERO
                 if net_signed == ZERO or net_signed * new_net < ZERO:
                     first_open = ut
                 elif new_net == ZERO:
@@ -438,7 +428,7 @@ def reconstruct_hidden_positions(
         upnl = (mp - entry) * qty if side == "LONG" else (entry - mp) * qty
         opened = (
             int(pc.get("opened") or 0)
-            if (pc and not walked_back_start)
+            if (pc and not closing_fills)
             else (first_open or (int(pc.get("opened") or 0) if pc else 0))
         )
         one_way.add(sym)

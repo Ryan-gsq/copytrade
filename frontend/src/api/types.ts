@@ -26,6 +26,13 @@ export interface ActivePosition {
   unrealized_pnl: string;
   unrealized_pnl_pct: string;
   notional_value: string;
+  entry_notional: string | null;
+  entry_notional_pct: string | null;
+  entry_pct_estimated: boolean;
+  account_pnl_pct: string | null;
+  liquidation_price: string | null;
+  liquidation_distance_pct: string | null;
+  liquidation_reason: string | null;
   is_estimated: boolean;
   behavior_tags: string[];
   opened_at: string;
@@ -187,9 +194,12 @@ export interface DrawdownZone {
   label: string;
 }
 
+export const performanceRanges = ['7D', '30D', '90D', '180D'] as const;
+export type PerformanceRange = typeof performanceRanges[number];
+
 export interface EquityCashflow {
   trader_id: string;
-  range: string;
+  range: PerformanceRange;
   timezone?: string;
   points: EquityCashflowPoint[];
   drawdown_zones: DrawdownZone[];
@@ -198,11 +208,11 @@ export interface EquityCashflow {
 
 export interface AnalyticsData {
   trader_id: string;
+  range: PerformanceRange;
   kpis: {
-    cumulative_pnl_30d: string;
-    pnl_7d: string;
-    mdd_30d: string;
-    displayed_roi_30d: string;
+    cumulative_pnl: string | null;
+    mdd: string | null;
+    displayed_roi: string | null;
     implied_denominator: string | null;
     peak_equity: string | null;
     in_position_deposit_ratio_pct: string;
@@ -210,9 +220,7 @@ export interface AnalyticsData {
     in_position_deposit_count?: number;
     underwater_deposit_count?: number;
     averaging_rounds: number;
-    total_copiers_pnl: string;
-    active_copiers_pnl: string;
-    exited_copiers_pnl: string;
+    total_copiers_pnl: string | null;
   };
   locked_denominator: {
     displayed_roi_pct: string | null;

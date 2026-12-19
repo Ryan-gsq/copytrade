@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session
 from ..db import immediate_transaction, now_ms
 from ..domain.types import to_decimal
 from ..models import (
-    ActivePosition,
     AdminSession,
     ClosedPosition,
     OrderRecord,
@@ -45,7 +44,7 @@ from ..services.presenter import (
     build_trader_matrix,
     closed_position_to_out,
     order_to_out,
-    position_to_out,
+    portfolio_positions,
     risk_history_to_out,
     rule_to_out,
     trader_to_summary,
@@ -140,17 +139,11 @@ def get_trader(
 ) -> TraderDetailOut:
     t = _get_trader_or_404(session, trader_id)
     summary = trader_to_summary(session, t)
-    positions = list(
-        session.scalars(
-            select(ActivePosition)
-            .where(ActivePosition.trader_id == trader_id)
-            .order_by(ActivePosition.symbol.asc(), ActivePosition.position_side.asc())
-        ).all()
-    )
+    _, positions = portfolio_positions(session, t)
     return TraderDetailOut(
         **summary.model_dump(),
         description=t.description,
-        positions=[position_to_out(p) for p in positions],
+        positions=positions,
     )
 
 
@@ -220,15 +213,8 @@ def get_positions(
     _admin: AdminSession = Depends(require_admin),
     session: Session = Depends(get_db),
 ) -> list[ActivePositionOut]:
-    _get_trader_or_404(session, trader_id)
-    rows = list(
-        session.scalars(
-            select(ActivePosition)
-            .where(ActivePosition.trader_id == trader_id)
-            .order_by(ActivePosition.symbol.asc(), ActivePosition.position_side.asc())
-        ).all()
-    )
-    return [position_to_out(p) for p in rows]
+    _, positions = portfolio_positions(session, _get_trader_or_404(session, trader_id))
+    return positions
 
 
 @router.get("/{trader_id}/closed-positions", response_model=list[ClosedPositionOut])
@@ -337,12 +323,13 @@ def get_transfers(
 @router.get("/{trader_id}/analytics", response_model=AnalyticsOut)
 def get_analytics(
     trader_id: str,
+    range: str = Query(default="30D"),
     tz: str | None = Query(default=None),
     _admin: AdminSession = Depends(require_admin),
     session: Session = Depends(get_db),
 ) -> AnalyticsOut:
     t = _get_trader_or_404(session, trader_id)
-    return get_trader_analytics(session, t, tz=tz)
+    return get_trader_analytics(session, t, range_str=range, tz=tz)
 
 
 @router.get("/{trader_id}/risk-history", response_model=list[RiskHistoryOut])

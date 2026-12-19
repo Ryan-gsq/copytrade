@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from statistics import median
 
 from .types import HUNDRED, ZERO, d_str, format_tz_label, ms_to_tz, resolve_tz
+
+PERFORMANCE_DAYS = {"7D": 7, "30D": 30, "90D": 90, "180D": 180}
 
 
 @dataclass(frozen=True)
@@ -44,25 +46,25 @@ class DailyPoint:
 
 def compute_locked_denominator_roi(
     *,
-    pnl_30d: Decimal,
-    displayed_roi_pct: Decimal,
+    pnl: Decimal | None,
+    displayed_roi_pct: Decimal | None,
     current_balance: Decimal,
     peak_balance: Decimal,
     total_deposits: Decimal,
 ) -> dict[str, str | None]:
     """Expose Binance's locked denominator bias vs real peak/deposit denominators."""
     implied_denom: Decimal | None = None
-    if displayed_roi_pct != ZERO and (pnl_30d * displayed_roi_pct) >= ZERO:
-        implied_denom = pnl_30d / (displayed_roi_pct / HUNDRED)
+    if displayed_roi_pct and pnl is not None and (pnl * displayed_roi_pct) >= ZERO:
+        implied_denom = pnl / (displayed_roi_pct / HUNDRED)
         if implied_denom <= ZERO:
             implied_denom = None
     eff_peak = max(peak_balance, current_balance)
     roi_on_peak: Decimal | None = None
-    if eff_peak > ZERO:
-        roi_on_peak = (pnl_30d / eff_peak) * HUNDRED
+    if eff_peak > ZERO and pnl is not None:
+        roi_on_peak = (pnl / eff_peak) * HUNDRED
     roi_on_deposits: Decimal | None = None
-    if total_deposits > ZERO:
-        roi_on_deposits = (pnl_30d / total_deposits) * HUNDRED
+    if total_deposits > ZERO and pnl is not None:
+        roi_on_deposits = (pnl / total_deposits) * HUNDRED
     return {
         "displayed_roi_pct": d_str(displayed_roi_pct, 2),
         "implied_denominator": d_str(implied_denom, 2),
@@ -543,32 +545,24 @@ class CopierLifecycleRow:
 def aggregate_copyist_cohorts(
     *,
     rows: list[CopierLifecycleRow],
-    now_ms: int,
+    end_ms: int,
+    days: int,
     observation_start_ms: int | None,
-    exchange_total_copier_pnl: Decimal,
-    exchange_current_copy_count: int,
-    exchange_total_copy_count: int,
 ) -> dict[str, object]:
     """Group surviving copiers by entry-day buckets and explicitly include coverage_note."""
     active = [r for r in rows if r.status == "active"]
     exited = [r for r in rows if r.status == "exited"]
     active_pnl = sum((r.total_pnl for r in active), ZERO)
     tracked_exited_pnl = sum((r.total_pnl for r in exited), ZERO)
-    # Inferred exited PnL when total exchange copier PnL diverges from active sum
-    inferred_exited_pnl = exchange_total_copier_pnl - active_pnl if active else tracked_exited_pnl
-
-    now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC)
-    buckets_def = [
-        ("近 3 天", now_dt - timedelta(days=3), now_dt + timedelta(days=1)),
-        ("4–7 天", now_dt - timedelta(days=7), now_dt - timedelta(days=3)),
-        ("8–14 天", now_dt - timedelta(days=14), now_dt - timedelta(days=7)),
-        ("15–30 天", now_dt - timedelta(days=30), now_dt - timedelta(days=14)),
-        ("30 天以上", datetime(2015, 1, 1, tzinfo=UTC), now_dt - timedelta(days=30)),
-    ]
     cohorts: list[dict[str, object]] = []
-    for label, start_dt, end_dt in buckets_def:
-        s_ms = int(start_dt.timestamp() * 1000)
-        e_ms = int(end_dt.timestamp() * 1000)
+    previous = 0
+    for limit in (3, 7, 14, 30, 90, 180):
+        if limit > days:
+            break
+        label = "近 3 天" if not previous else f"{previous + 1}–{limit} 天"
+        s_ms = end_ms - limit * 86_400_000
+        e_ms = end_ms - previous * 86_400_000
+        previous = limit
         grp = [r for r in active if s_ms <= r.entry_time_ms < e_ms]
         if not grp:
             cohorts.append(
@@ -607,13 +601,13 @@ def aggregate_copyist_cohorts(
         "离场统计自本系统开始观测起通过完整快照 diff 累积，名次跌出 Top N 不等同于全量离场。"
     )
     return {
-        "total_copiers": max(exchange_total_copy_count, len(rows)),
-        "active_copiers": max(exchange_current_copy_count, len(active)),
+        "total_copiers": len(rows),
+        "active_copiers": len(active),
         "tracked_active_copiers": len(active),
         "exited_copiers": len(exited),
-        "total_copiers_pnl": d_str(exchange_total_copier_pnl, 2) or "0",
+        "total_copiers_pnl": d_str(active_pnl + tracked_exited_pnl, 2) or "0",
         "active_copiers_pnl": d_str(active_pnl, 2) or "0",
-        "exited_copiers_pnl": d_str(inferred_exited_pnl, 2) or "0",
+        "exited_copiers_pnl": d_str(tracked_exited_pnl, 2) or "0",
         "observation_start_at": obs_iso,
         "coverage_note": coverage_note,
         "cohorts": cohorts,

@@ -37,7 +37,8 @@ from app.models import (
     TransferRecord,
 )
 from app.ports.channel import DeliveryResult
-from app.ports.exchange import ExchangeCapabilities
+from app.ports.exchange import ExchangeCapabilities, SourceUnavailableError
+from app.queries.analytics import get_trader_analytics
 from app.queries.traders import get_transfers_with_context, list_trader_summaries
 from app.security import InvalidEncryptionKey, encrypt_secret, hash_password
 from app.services.bootstrap import ensure_bootstrap
@@ -349,12 +350,12 @@ def test_estimated_position_transfer_does_not_fire_confirmed_risk(session_factor
 
 
 def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
-    # 1. Empty DB upgrades to head (0004_projection_runs) and matches Base.metadata with 0 diffs
+    # 1. Empty DB upgrades to head and matches Base.metadata with 0 diffs
     empty_eng = create_db_engine(Settings(database_path=str(tmp_path / "empty.sqlite3"), secret_key="k"))
     try:
         r = adopt_and_upgrade(empty_eng)
-        assert r.current_revision == "0004_projection_runs"
-        assert r.table_count == 26
+        assert r.current_revision == "0005_position_risk"
+        assert r.table_count == 27
         ok, fk = run_sqlite_integrity_check(empty_eng)
         assert ok and fk == 0
         with empty_eng.connect() as conn:
@@ -362,7 +363,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
             assert diffs == [], f"Unexpected Alembic diffs: {diffs}"
         # Idempotent double upgrade
         r2 = adopt_and_upgrade(empty_eng)
-        assert r2.stamped_revision is None and r2.current_revision == "0004_projection_runs"
+        assert r2.stamped_revision is None and r2.current_revision == "0005_position_risk"
     finally:
         empty_eng.dispose()
 
@@ -378,7 +379,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
                 conn.commit()
             rep = adopt_and_upgrade(b_eng)
             assert rep.stamped_revision == baseline
-            assert rep.current_revision == "0004_projection_runs"
+            assert rep.current_revision == "0005_position_risk"
         finally:
             b_eng.dispose()
 
@@ -413,6 +414,9 @@ class _StubExchange:
     async def get_detail(self, portfolio_id: str, **kwargs: Any) -> tuple[dict[str, Any], int]:
         return {}, 1
 
+    async def get_maintenance_schedules(self, **kwargs: Any) -> tuple[dict[str, Any], int]:
+        return {}, 1
+
     async def get_performance(self, portfolio_id: str, **kwargs: Any) -> tuple[dict[str, Any], int]:
         return {}, 1
 
@@ -444,6 +448,33 @@ class _StubExchange:
 
     async def get_mark_prices(self, symbols: list[str], **kwargs: Any) -> dict[str, Decimal]:
         return {}
+
+
+@pytest.mark.asyncio
+async def test_period_performance_cache_keeps_last_good_window(
+    session_factory: sessionmaker[Session], tmp_settings: Settings,
+) -> None:
+    class Exchange(_StubExchange):
+        async def get_performance(self, portfolio_id: str, **kwargs: Any) -> tuple[dict[str, Any], int]:
+            period = kwargs["time_range"]
+            if period == "90D":
+                raise SourceUnavailableError("temporary")
+            days = int(period[:-1])
+            return {"timeRange": period, "pnl": days * 5, "roi": days, "mdd": 2}, 1
+
+    with session_factory() as s, immediate_transaction(s):
+        trader = _add_trader(s)
+        trader.performance_json = json.dumps({"90D": {"pnl": 450, "roi": 90}})
+    collector = CollectorService(session_factory, tmp_settings, Exchange(), MarkPriceCache())
+    assert await collector._sync_detail_and_chart(trader.id, trader.portfolio_id) == (True, True)
+    with session_factory() as s:
+        saved = s.get(Trader, trader.id)
+        assert saved
+        for days in (7, 30, 90, 180):
+            report = get_trader_analytics(s, saved, range_str=f"{days}D")
+            assert report.kpis["cumulative_pnl"] == str(days * 5)
+            assert report.kpis["displayed_roi"] == str(days)
+            assert report.kpis["implied_denominator"] == "500"
 
 
 @pytest.mark.asyncio

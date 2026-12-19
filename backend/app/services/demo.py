@@ -93,10 +93,17 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     current_copy_count=300,
                     max_copy_count=1000,
                     total_copy_count=468,
-                    pnl_7d="184220.40",
+                    pnl_7d="564108.70",
                     pnl_30d="1284108.70",
                     roi_30d="1393.40",
                     mdd_30d="65.55",
+                    performance_json=json.dumps({
+                        "7D": {"pnl": "564108.70", "roi": "57.56", "mdd": "26.2", "copierPnl": "18500"},
+                        **{
+                            period: {"pnl": "1284108.70", "roi": "1393.40", "mdd": "65.55", "copierPnl": "79163.27"}
+                            for period in ("30D", "90D", "180D")
+                        },
+                    }),
                     win_rate_30d="88.80",
                     sync_status="healthy",
                     priority="S",
@@ -387,7 +394,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
             (1120000, 980000, 0, 270000, 12.4, None),
             (1195000, 810000, 0, 245000, 6.0, None),
             (1260000, 720000, 0, 155000, 2.0, None),
-            (1284108, 694100, 0, 50000, 0, None),
+            (1284108.70, 694100, 0, 50000, 0, None),
         ]
         for idx, (cpnl, bal, dep, wd, dd, note) in enumerate(nomal_curve):
             d_utc = (now_dt - timedelta(days=len(nomal_curve) - 1 - idx)).isoformat()

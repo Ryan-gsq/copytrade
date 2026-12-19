@@ -20,6 +20,15 @@ from ..domain.engine import (
     select_recipients,
     update_mfe_mae,
 )
+from ..domain.formatter import risk_summary
+from ..domain.position_risk import (
+    Exposure,
+    Liquidation,
+    changed_notional,
+    percentage,
+    remaining_entry_pct,
+    risk_fields,
+)
 from ..domain.replay import replay_live_deltas
 from ..domain.types import (
     ZERO,
@@ -51,6 +60,7 @@ from .policies import (
     load_quiet_hours,
     load_target_subscriptions,
 )
+from .position_risk import alert_metrics, equity_at_changes, snapshot_equity, value_portfolio
 
 
 def _record_observation(
@@ -110,6 +120,11 @@ def publish_event_in_tx(
         return existing
 
     ts = now_ms()
+    if has_risk:
+        session.flush()
+        payload = {**(payload or {}), **alert_metrics(session, trader, symbol, position_side)}
+    if payload and (extra := risk_summary(action, payload)):
+        summary = f"{summary} · {extra}"
     ev = FeedEvent(
         id=event_id,
         trader_id=trader.id,
@@ -178,9 +193,13 @@ def _flush_merge_row(
     except ValueError:
         meta = {}
     tag = meta.get("behavior_tag") or action_cn
+    for name in ("change_notional", "change_notional_pct"):
+        if meta.get(name) is not None:
+            meta[name] = d_str(to_decimal(meta[name]), 2)
     window_sec = max(1, (win.flush_at_ms - win.started_at_ms) // 1000)
     summary = f"{win.qty_before} -> {win.qty_after} · 均价 {win.avg_price} · {tag}"
     payload = {
+        **meta,
         "symbol": win.symbol,
         "position_side": win.position_side,
         "qty_before": win.qty_before,
@@ -241,6 +260,7 @@ def _emit_or_merge_delta(
     *,
     at_ms: int,
     merge_window_seconds: int,
+    metrics: dict[str, Any],
 ) -> None:
     existing_win = session.scalar(
         select(PendingMergeWindow).where(
@@ -262,14 +282,19 @@ def _emit_or_merge_delta(
             _flush_merge_row(session, trader, opp_win)
 
     if delta.action in (EventAction.ADD, EventAction.REDUCE):
+        meta = {**metrics, "behavior_tag": delta.behavior_tag, "is_estimated": delta.is_estimated}
         if existing_win is not None and existing_win.action == delta.action.value and at_ms <= existing_win.flush_at_ms:
+            previous = json.loads(existing_win.payload_json)
+            for name in ("change_notional", "change_notional_pct"):
+                meta[name] = (
+                    d_str(to_decimal(previous[name]) + to_decimal(metrics[name]))
+                    if previous.get(name) is not None and metrics.get(name) is not None else None
+                )
             existing_win.qty_after = d_str(delta.qty_after) or "0"
             existing_win.avg_price = d_str(delta.entry_price_after or delta.price) or "0"
             existing_win.last_event_at_ms = at_ms
             existing_win.merge_count += 1
-            existing_win.payload_json = json.dumps(
-                {"behavior_tag": delta.behavior_tag, "is_estimated": delta.is_estimated}, ensure_ascii=False
-            )
+            existing_win.payload_json = json.dumps(meta, ensure_ascii=False)
             return
         if existing_win is not None:
             # Flush old window and reuse the SAME row in place to avoid SQLAlchemy INSERT-before-DELETE
@@ -283,9 +308,7 @@ def _emit_or_merge_delta(
             existing_win.qty_before = d_str(delta.qty_before) or "0"
             existing_win.qty_after = d_str(delta.qty_after) or "0"
             existing_win.avg_price = d_str(delta.entry_price_after or delta.price) or "0"
-            existing_win.payload_json = json.dumps(
-                {"behavior_tag": delta.behavior_tag, "is_estimated": delta.is_estimated}, ensure_ascii=False
-            )
+            existing_win.payload_json = json.dumps(meta, ensure_ascii=False)
             return
         session.add(
             PendingMergeWindow(
@@ -300,9 +323,7 @@ def _emit_or_merge_delta(
                 qty_before=d_str(delta.qty_before) or "0",
                 qty_after=d_str(delta.qty_after) or "0",
                 avg_price=d_str(delta.entry_price_after or delta.price) or "0",
-                payload_json=json.dumps(
-                    {"behavior_tag": delta.behavior_tag, "is_estimated": delta.is_estimated}, ensure_ascii=False
-                ),
+                payload_json=json.dumps(meta, ensure_ascii=False),
             )
         )
         return
@@ -315,8 +336,6 @@ def _emit_or_merge_delta(
     if delta.action == EventAction.OPEN:
         title = f"{delta.symbol} {side_cn} · 开仓"
         summary = f"0 -> {d_str(delta.qty_after)} · 均价 {d_str(delta.entry_price_after or delta.price)}"
-        if not delta.is_estimated:
-            summary += f" · {d_str(delta.leverage)}x"
     elif delta.action == EventAction.CLOSE:
         title = f"{delta.symbol} {side_cn} · 平仓"
         pnl_txt = d_str(delta.unrealized_pnl, 2) or "0"
@@ -339,6 +358,7 @@ def _emit_or_merge_delta(
         summary=summary,
         occurred_at_ms=at_ms,
         payload={
+            **metrics,
             "symbol": delta.symbol,
             "position_side": delta.side,
             "prev_side": delta.prev_side,
@@ -428,7 +448,44 @@ def ingest_position_snapshot(
             ]
         deltas = [delta for _, delta in changes]
         do_risk = do_risk and not untrusted
-        progress["priced"] = do_risk
+        priced = do_risk and all(p.mark_price > ZERO for p in items if p.quantity != ZERO)
+        progress["priced"] = priced
+        if not historical and priced and cursor.get("priced", True):
+            marks = {p.symbol: p.mark_price for p in normalized.values()}
+            equity, references = equity_at_changes(trader, existing_rows, marks, deltas)
+        else:
+            equity = to_decimal(trader.margin_balance)
+            references = [equity] * len(deltas)
+        trader.estimated_balance = d_str(equity, 2) or "0"
+        entry_pcts = {
+            key: to_decimal(row.entry_notional_pct) if row.entry_notional_pct is not None else None
+            for key, row in row_map.items()
+        }
+        change_metrics: list[dict[str, Any]] = []
+        for delta, reference in zip(deltas, references, strict=True):
+            key = (delta.symbol, delta.side)
+            if historical:
+                entry_pcts[key] = None
+                continue
+            amount = changed_notional(delta)
+            pct = percentage(amount, reference) if amount is not None else None
+            entry_pcts[key] = remaining_entry_pct(delta, entry_pcts.get(key), pct)
+            merged = delta.action in (EventAction.ADD, EventAction.REDUCE)
+            metrics: dict[str, Any] = {
+                "account_equity": d_str(reference, 2),
+                "change_notional": d_str(amount, None if merged else 2),
+                "change_notional_pct": d_str(pct, None if merged else 2),
+                "reference_price": not hidden and delta.action in (EventAction.CLOSE, EventAction.REDUCE),
+            }
+            if delta.action == EventAction.CLOSE:
+                metrics["account_pnl_pct"] = d_str(percentage(delta.unrealized_pnl, reference), 2)
+            else:
+                # Intermediate fills may disappear before this poll ends.
+                position = Exposure(delta.qty_after, delta.entry_price_after or ZERO, delta.price)
+                metrics.update(risk_fields(
+                    position, entry_pcts[key], reference, delta.unrealized_pnl, Liquidation("轮询内过渡仓位"),
+                ))
+            change_metrics.append(metrics)
         advance_sync_state(session, trader_id, "positions", "live", at_ms=at_ms, cursor=progress)
         trader.last_position_poll_ms = at_ms
 
@@ -496,6 +553,8 @@ def ingest_position_snapshot(
                     pos.opened_at_ms is not None and pos.opened_at_ms > existing_row.opened_at_ms + 60_000
                 )
                 if reopened:
+                    if key not in opened_keys:
+                        entry_pcts[key] = None
                     existing_row.lifecycle_id = f"lc:{trader.portfolio_id}:{pos.symbol}:{pos.side.value}:{at_ms}:{uuid.uuid4().hex[:6]}"
                     existing_row.opened_at_ms = pos.opened_at_ms or at_ms
                     mfe_pct = max(ZERO, pos.unrealized_pnl_pct)
@@ -539,6 +598,7 @@ def ingest_position_snapshot(
                         tags.append("估算仓位")
                 existing_row.quantity = d_str(pos.quantity) or "0"
                 existing_row.entry_price = d_str(pos.entry_price) or "0"
+                existing_row.entry_notional_pct = d_str(entry_pcts.get(key))
                 existing_row.mark_price = d_str(pos.mark_price) or "0"
                 existing_row.leverage = d_str(pos.leverage) or "1"
                 existing_row.isolated = pos.isolated
@@ -570,6 +630,7 @@ def ingest_position_snapshot(
                         lifecycle_id=f"lc:{trader.portfolio_id}:{pos.symbol}:{pos.side.value}:{at_ms}:{uuid.uuid4().hex[:6]}",
                         quantity=d_str(pos.quantity) or "0",
                         entry_price=d_str(pos.entry_price) or "0",
+                        entry_notional_pct=d_str(entry_pcts.get(key)),
                         mark_price=d_str(pos.mark_price) or "0",
                         leverage=d_str(pos.leverage) or "1",
                         isolated=pos.isolated,
@@ -589,26 +650,30 @@ def ingest_position_snapshot(
                     )
                 )
 
-        # Update estimated balance on trader
-        total_upnl = sum((p.unrealized_pnl for p in normalized.values()), ZERO)
-        trader.estimated_balance = d_str(to_decimal(trader.margin_balance) + total_upnl, 2) or "0"
         trader.last_trusted_at_ms = at_ms
         trader.last_error = None
         if not trader.paused and trader.initial_sync_done:
             trader.sync_status = "healthy"
 
-        if not historical and emit_events:
-            for event_ms, delta in changes:
-                _emit_or_merge_delta(session, trader, delta, at_ms=event_ms, merge_window_seconds=merge_window_seconds)
+        if changes and not historical and emit_events:
+            session.flush()
+            _, valued = value_portfolio(session, trader)
+            by_key = {(p.row.symbol, p.row.position_side): p for p in valued}
+            for (event_ms, delta), metrics in zip(changes, change_metrics, strict=True):
+                current = by_key.get((delta.symbol, delta.side))
+                if current and current.exposure.quantity == delta.qty_after and current.exposure.entry == delta.entry_price_after:
+                    metrics.update(current.fields)
+                _emit_or_merge_delta(
+                    session, trader, delta, at_ms=event_ms, merge_window_seconds=merge_window_seconds, metrics=metrics,
+                )
                 # Another fill in this poll can immediately switch or close a pending window.
                 session.flush()
 
         # Hidden portfolios need a reconciled replay and fresh marks for risk evaluation.
         if do_risk:
-            margin_bal = to_decimal(trader.margin_balance)
             total_notional = sum((p.notional_value for p in normalized.values()), ZERO)
-            if margin_bal > ZERO:
-                lev = total_notional / margin_bal
+            if equity > ZERO:
+                lev = total_notional / equity
                 _evaluate_metric_in_tx(
                     session,
                     trader=trader,
@@ -618,7 +683,7 @@ def ingest_position_snapshot(
                     value=lev,
                     at_ms=at_ms,
                     historical=historical,
-                    evidence={"notional": d_str(total_notional, 2), "margin_balance": d_str(margin_bal, 2)},
+                    evidence={"notional": d_str(total_notional, 2), "margin_balance": d_str(equity, 2)},
                 )
             if total_notional > ZERO:
                 # Aggregate LONG + SHORT notional per symbol
@@ -702,7 +767,7 @@ def ingest_transfers(
             if floating_pnl_override is None
             else floating_pnl_override
         )
-        cur_margin = to_decimal(trader.margin_balance) if equity_before_override is None else equity_before_override
+        cur_margin = snapshot_equity(trader) if equity_before_override is None else equity_before_override
 
         for fact in ordered:
             is_new = _record_observation(
@@ -818,6 +883,13 @@ def ingest_transfers(
 
             feed_event_id: str | None = None
             if not is_hist:
+                # Only newly confirmed cash flows after the balance snapshot move projected equity.
+                if (
+                    equity_before_override is None and trader.last_detail_poll_ms > 0
+                    and fact.occurred_at_ms > trader.last_detail_poll_ms and fact.coin == "USDT"
+                ):
+                    cur_margin += fact.amount if fact.direction == "DEPOSIT" else -fact.amount
+                    trader.estimated_balance = d_str(cur_margin, 2) or "0"
                 feed_event_id = f"evt:tr:{trader.portfolio_id}:{fact.source_id}"
                 verb = "转入" if fact.direction == "DEPOSIT" else "转出"
                 ratio_txt = f"占划转前权益 {d_str(ev_eval.equity_ratio_pct, 1)}%" if ev_eval.equity_ratio_pct is not None else "已确认流水"

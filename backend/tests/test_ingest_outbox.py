@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 
 import pytest
@@ -8,11 +9,14 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.adapters.base import DeliveryResult, PermanentDeliveryError, TransientDeliveryError
 from app.config import Settings
+from app.db import now_ms
+from app.domain.formatter import format_telegram_message, format_webpush_payload
 from app.domain.types import PositionSnapshotItem, TransferFact
 from app.models import (
     ActivePosition,
     ClosedPosition,
     FeedEvent,
+    MaintenanceSchedule,
     NotificationTarget,
     OutboxTask,
     Trader,
@@ -20,6 +24,7 @@ from app.models import (
 )
 from app.services.ingest import flush_due_merge_windows, ingest_position_snapshot, ingest_transfers
 from app.services.outbox import OutboxDispatcher
+from app.services.presenter import portfolio_positions
 
 
 class _FakeAdapter:
@@ -77,6 +82,113 @@ def _setup_trader_and_targets(sf: sessionmaker[Session]) -> str:
         )
         s.commit()
     return tid
+
+
+def test_equity_and_open_notional_use_margin_balance_once(session_factory: sessionmaker[Session]) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    with session_factory() as s:
+        s.add(MaintenanceSchedule(
+            symbol="BTCUSDT", tiers_json='[["0","1000000","0.005","0"]]', fetched_at_ms=now_ms(),
+        ))
+        s.commit()
+        ingest_position_snapshot(
+            s, trader_id=tid, one_way_symbols=set(), at_ms=12_000,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal(1), Decimal(50000), Decimal(51000))],
+        )
+        trader = s.get(Trader, tid)
+        assert trader is not None and trader.estimated_balance == "10000"
+        event = s.scalar(select(FeedEvent).where(FeedEvent.action == "OPEN"))
+        assert event is not None
+        payload = json.loads(event.payload_json)
+        assert payload["entry_notional_pct"] == "500"
+        assert payload["account_pnl_pct"] == "10"
+        assert "500%" in event.summary
+        assert payload["liquidation_price"] == "41206.0301507538"
+        assert payload["liquidation_distance_pct"] == "19.2"
+        risk = s.scalar(select(FeedEvent).where(FeedEvent.action == "RISK_BREACH"))
+        assert risk and "BTCUSDT" in risk.summary and "全仓预估强平" in risk.summary
+        args = dict(
+            event_id=event.id, trader_name=event.trader_name, title=event.title, summary=event.summary,
+            primary_topic=event.primary_topic, has_risk=False, risk_reason=None,
+        )
+        telegram = format_telegram_message(**args, payload=payload)
+        push = json.loads(format_webpush_payload(**args, trader_id=tid))
+        for body in (telegram, push["body"]):
+            assert "500%" in body and "19.2%" in body and "盈亏占账户 10%" in body
+        equity, live = portfolio_positions(s, trader, {"BTCUSDT": "52000"})
+        assert equity == 11000
+        assert live[0].entry_notional_pct == "500"
+        assert live[0].liquidation_price == payload["liquidation_price"]
+        assert live[0].account_pnl_pct == "18.18"
+        assert live[0].liquidation_distance_pct != payload["liquidation_distance_pct"]
+
+
+def test_historical_entry_uses_explicit_fallback(session_factory: sessionmaker[Session]) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    with session_factory() as s:
+        ingest_position_snapshot(
+            s, trader_id=tid, one_way_symbols=set(), at_ms=12_000, historical=True,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal(1), Decimal(50000), Decimal(51000))],
+        )
+        trader = s.get(Trader, tid)
+        assert trader
+        _, positions = portfolio_positions(s, trader, {"BTCUSDT": "52000"})
+        assert positions[0].entry_pct_estimated and positions[0].entry_notional_pct == "454.55"
+        assert positions[0].liquidation_price is None
+        assert positions[0].liquidation_reason == "缺少维持保证金档位"
+
+
+def test_equity_moves_once_for_fills_and_new_transfers(session_factory: sessionmaker[Session]) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    with session_factory() as s:
+        trader = s.get(Trader, tid)
+        assert trader
+        trader.last_detail_poll_ms = 11_000
+        trader.estimated_balance = trader.margin_balance
+        s.commit()
+        ingest_position_snapshot(s, trader_id=tid, items=[], one_way_symbols=set(), at_ms=12_000)
+        position = PositionSnapshotItem("BTCUSDT", "SHORT", Decimal(1), Decimal(50000), Decimal(51000))
+        for ts in [13_000, 14_000]:
+            ingest_position_snapshot(s, trader_id=tid, items=[position], one_way_symbols=set(), at_ms=ts)
+            assert trader.estimated_balance == "9000"
+        facts = [
+            TransferFact("old", 10_500, "DEPOSIT", "LEAD_DEPOSIT", "USDT", Decimal(200)),
+            TransferFact("new", 14_500, "DEPOSIT", "LEAD_DEPOSIT", "USDT", Decimal(500)),
+        ]
+        for _ in range(2):
+            ingest_transfers(s, trader_id=tid, facts=facts)
+            assert trader.estimated_balance == "9500"
+        _, positions = portfolio_positions(s, trader)
+        assert positions[0].entry_notional_pct == "500"
+        assert positions[0].account_pnl_pct == "-10.53"
+
+
+def test_changes_keep_event_time_exposure_after_merge_and_reversal(session_factory: sessionmaker[Session]) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+
+    def poll(ts: int, qty: int, entry: int, mark: int) -> None:
+        with session_factory() as s:
+            ingest_position_snapshot(
+                s, trader_id=tid, one_way_symbols={"BTCUSDT"}, at_ms=ts,
+                items=[PositionSnapshotItem("BTCUSDT", "BOTH", Decimal(qty), Decimal(entry), Decimal(mark))],
+            )
+
+    poll(11_000, 1, 10000, 10000)
+    poll(12_000, 2, 11000, 12000)
+    poll(13_000, 3, 12000, 14000)
+    poll(14_000, 1, 12000, 14000)
+    poll(15_000, -2, 14000, 14000)
+    with session_factory() as s:
+        events = list(s.scalars(select(FeedEvent).where(FeedEvent.primary_topic == "position").order_by(FeedEvent.seq)))
+        assert [e.action for e in events] == ["OPEN", "ADD", "REDUCE", "REVERSE"]
+        added, reduced, reversed_pos = [json.loads(e.payload_json) for e in events[1:]]
+        assert added["change_notional"] == "26000"
+        assert added["change_notional_pct"] == "187.5"
+        assert added["entry_notional_pct"] == "287.5"
+        assert reduced["entry_notional_pct"] == "95.83"
+        assert reversed_pos["entry_notional_pct"] == "175"
+        assert reversed_pos["change_notional"] == "28000"
+        assert "187.5%" in events[1].summary and "287.5%" in events[1].summary
 
 
 def test_initial_sync_quiet_and_merge_window_then_close(session_factory: sessionmaker[Session]) -> None:

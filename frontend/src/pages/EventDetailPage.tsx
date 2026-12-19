@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, ArrowRight, Send, Smartphone } from 'lucide-react';
 import { api } from '../api/client';
 import { DeliveryStatusPill, DirectionBadge, MergeChip, TopicBadge } from '../components/Badges';
-import { fmtPct, fmtQty, fmtUsd, fmtUtc8, getTzLabel, pnlColor, toNum } from '../lib/format';
+import { fmtPct, fmtPrice, fmtQty, fmtUsd, fmtUtc8, getTzLabel, pnlColor, toNum } from '../lib/format';
 
 export function EventDetailPage() {
   const { id = '' } = useParams();
@@ -93,13 +93,18 @@ export function EventDetailPage() {
                 </div>
               ) : null}
             </div>
-          ) : payload.symbol ? (
+          ) : payload.symbol && payload.qty_after != null ? (
             <div className="mt-2 space-y-1">
               <div className="num text-[18px] font-medium text-[#141413]">{String(payload.symbol)}</div>
               <div className="num text-[12px] text-[#6C6A64]">
                 数量 {String(payload.qty_before ?? '0')} → {String(payload.qty_after ?? '0')}
               </div>
-              <div className="num text-[12px] text-[#6C6A64]">均价 {String(payload.avg_price ?? '—')}</div>
+              <div className="num text-[12px] text-[#6C6A64]">
+                {event.action === 'CLOSE' ? '参考价' : '均价'} {fmtPrice(String(payload.avg_price ?? ''))}
+              </div>
+              {payload.account_equity != null && (
+                <div className="num text-[12px] text-[#6C6A64]">参考权益 {fmtUsd(String(payload.account_equity))}</div>
+              )}
             </div>
           ) : (
             <div className="mt-2 space-y-1">
@@ -125,7 +130,7 @@ export function EventDetailPage() {
                 当前浮盈亏 {fmtUsd(trader.floating_pnl, { signed: true })}
               </div>
               <div className="num text-[12px] text-[#6C6A64]">
-                名义杠杆 {toNum(trader.nominal_leverage).toFixed(1)}x · {trader.active_position_count} 仓
+                当前名义占比 {fmtPct(toNum(trader.nominal_leverage) * 100)} · {trader.active_position_count} 仓
               </div>
             </div>
           ) : (
@@ -184,22 +189,26 @@ export function EventDetailPage() {
         ) : (
           <div className="divide-y divide-[#EBE6DF]">
             {current_positions.map((p) => (
-              <div key={p.lifecycle_id} className="px-4 py-3 flex items-center justify-between gap-2 text-[12.5px]">
+              <div key={p.lifecycle_id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
                 <div className="flex items-center gap-2">
                   <DirectionBadge side={p.position_side} />
                   <div>
                     <div className="num font-medium text-[#141413]">{p.symbol}</div>
                     <div className="num text-[11px] text-[#8E8B82]">
-                      {fmtQty(p.quantity)} · {p.leverage}x
+                      {fmtQty(p.quantity)} · {p.entry_pct_estimated ? '按当前权益' : '开仓占比'} {fmtPct(p.entry_notional_pct, { decimals: 2 })}
                     </div>
                   </div>
+                </div>
+                <div className="num text-[12px] text-[#6C6A64]">
+                  全仓预估强平 {fmtPrice(p.liquidation_price)}
+                  <div>{p.liquidation_reason ?? `距强平 ${fmtPct(p.liquidation_distance_pct, { decimals: 2 })}`}</div>
                 </div>
                 <div className="text-right">
                   <div className={`num font-medium ${pnlColor(p.unrealized_pnl)}`}>
                     {fmtUsd(p.unrealized_pnl, { signed: true })}
                   </div>
                   <div className="num text-[10.5px] text-[#8E8B82]">
-                    MFE +{Math.abs(toNum(p.mfe_pct)).toFixed(1)}% / MAE -{Math.abs(toNum(p.mae_pct)).toFixed(1)}%
+                    占账户 {fmtPct(p.account_pnl_pct, { signed: true, decimals: 2 })}
                   </div>
                 </div>
               </div>

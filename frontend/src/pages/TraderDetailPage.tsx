@@ -13,7 +13,8 @@ import {
   Volume2,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { AnalyticsData, ClosedPosition, EquityCashflow, OrdersPage, OverrideState, Topic, TransfersPage } from '../api/types';
+import { performanceRanges, type PerformanceRange } from '../api/types';
+import type { ActivePosition, AnalyticsData, ClosedPosition, EquityCashflow, OrdersPage, OverrideState, Topic, TransfersPage } from '../api/types';
 import { ContextTag, DirectionBadge, StatusPill } from '../components/Badges';
 import { KpiCard } from '../components/KpiCard';
 import { SubscriptionMatrix } from '../components/SubscriptionMatrix';
@@ -55,7 +56,7 @@ export function TraderDetailPage() {
   const qc = useQueryClient();
 
   const [tab, setTab] = useState<TabKey>('positions');
-  const [range, setRange] = useState<'7D' | '30D' | '90D' | '180D'>('30D');
+  const [range, setRange] = useState<PerformanceRange>('30D');
   const [tradeSubTab, setTradeSubTab] = useState<'orders' | 'closed' | 'transfers'>('orders');
   const [ordSymbol, setOrdSymbol] = useState('');
   const [ordSide, setOrdSide] = useState('');
@@ -78,6 +79,7 @@ export function TraderDetailPage() {
     [trader?.positions]
   );
   const livePrices = useLivePrices(
+    traderId,
     activeSymbols,
     Boolean(trader && !trader.paused && !trader.id.startsWith('binance:demo-') && activeSymbols.length > 0 && tab === 'positions')
   );
@@ -90,8 +92,8 @@ export function TraderDetailPage() {
   });
 
   const { data: analytics } = useQuery({
-    queryKey: ['trader-analytics', traderId, sysTz],
-    queryFn: () => api.getAnalytics(traderId, sysTz),
+    queryKey: ['trader-analytics', traderId, range, sysTz],
+    queryFn: () => api.getAnalytics(traderId, range, sysTz),
     refetchInterval: 30_000,
     enabled: Boolean(traderId) && (tab === 'positions' || tab === 'analytics'),
   });
@@ -249,7 +251,7 @@ export function TraderDetailPage() {
               <span>历史关闭 <span className="num text-[#141413]">{trader.close_lead_count}</span></span>
               <span>线路 <span className="text-[#141413]">{trader.active_proxy_name}</span></span>
               <a
-                href={`https://www.binance.com/copy-trading/lead-details/${trader.portfolio_id}?timeRange=30D`}
+                href={`https://www.binance.com/copy-trading/lead-details/${trader.portfolio_id}?timeRange=${range}`}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 text-[#CC785C] hover:underline"
@@ -330,8 +332,17 @@ export function TraderDetailPage() {
         })}
       </div>
 
+      {tab === 'positions' && (
+        <PositionsPanel
+          positions={livePrices?.positions ?? trader.positions}
+          equity={toNum(livePrices?.equity ?? trader.estimated_balance)}
+          live={livePrices}
+          tzLabel={tzLabel}
+        />
+      )}
+
       {/* Shared 4 Forensic KPIs + Dual Chart for Tabs 1 & 2 */}
-      {(tab === 'positions' || tab === 'analytics') && analytics ? (
+      {tab === 'positions' || tab === 'analytics' ? (
         <ForensicTopSection
           analytics={analytics}
           equity={equity}
@@ -340,170 +351,8 @@ export function TraderDetailPage() {
         />
       ) : null}
 
-      {/* TAB 1: 持仓与出入金 */}
       {tab === 'positions' ? (
         <div className="space-y-5">
-          {/* Active Positions Table (Bidirectional + 1s Live PnL + Max MFE/MAE) */}
-          <section className="surface-card overflow-hidden">
-            <div className="px-4 py-3 bg-[#F5F0E8] border-b border-[#E6DFD8] flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <div className="text-[14px] font-medium text-[#141413]">
-                  当前持仓（支持双向） <span className="num text-[#6C6A64] font-normal ml-1">{trader.positions.length}</span>
-                </div>
-                {livePrices.connected ? (
-                  <span
-                    className="inline-flex items-center gap-1.5 rounded-full bg-[#E4F5EE] border border-[#B8E3D3] px-2 py-0.5 text-[10.5px] font-medium text-[#1D7455]"
-                    title={`报价源：${livePrices.source === 'ws' ? 'Binance WebSocket' : 'Binance REST 1s 聚合轮询'}`}
-                  >
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#228B67] animate-pulse-dot" />
-                    1s 实时
-                    {livePrices.updatedAt ? (
-                      <span className="num opacity-80">{fmtUtc8(new Date(livePrices.updatedAt).toISOString(), false)}</span>
-                    ) : null}
-                  </span>
-                ) : null}
-                {trader.positions.length > 0 ? (() => {
-                  const acctBal = toNum(trader.margin_balance);
-                  const totalLive = trader.positions.reduce((sum, p) => {
-                    const mp = livePrices.prices[p.symbol];
-                    const entry = toNum(p.entry_price);
-                    const qty = toNum(p.quantity);
-                    if (mp && entry > 0 && qty > 0) {
-                      return sum + (p.position_side === 'LONG' ? (mp - entry) * qty : (entry - mp) * qty);
-                    }
-                    return sum + toNum(p.unrealized_pnl);
-                  }, 0);
-                  const totalAcctPct = acctBal > 0 ? (totalLive / acctBal) * 100 : null;
-                  return (
-                    <span className={`num text-[12px] font-medium ${pnlColor(totalLive)}`}>
-                      合计 {fmtUsd(totalLive, { signed: true })}
-                      {totalAcctPct !== null ? <span className="text-[#6C6A64] font-normal ml-1">({fmtPct(totalAcctPct, { signed: true })} 账户)</span> : null}
-                    </span>
-                  );
-                })() : null}
-              </div>
-              <div className="text-[11.5px] text-[#6C6A64] inline-flex items-center gap-1">
-                <Info className="h-3.5 w-3.5" strokeWidth={1.5} />
-                最大浮盈 / 浮亏已结合 K 线高低点回补，持仓期间按 1s 标记价刷新极值
-              </div>
-            </div>
-            {trader.positions.length === 0 ? (
-              <div className="p-8 text-center text-[13px] text-[#8E8B82]">当前无活跃持仓</div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse min-w-[840px]">
-                  <thead>
-                    <tr className="border-b border-[#E6DFD8] bg-[#FAF9F5] text-[11.5px] font-medium text-[#6C6A64]">
-                      <th className="py-2.5 px-4">合约 / 方向</th>
-                      <th className="py-2.5 px-3 text-right">数量 / 名义</th>
-                      <th className="py-2.5 px-3 text-right">均价 / 标记价</th>
-                      <th className="py-2.5 px-3 text-right">未实现盈亏</th>
-                      <th className="py-2.5 px-3 text-right">最大浮盈 / 浮亏 (MFE / MAE)</th>
-                      <th className="py-2.5 px-3 text-right">已持时长</th>
-                      <th className="py-2.5 px-4">行为标签</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {trader.positions.map((p) => {
-                      const entry = toNum(p.entry_price);
-                      const qty = toNum(p.quantity);
-                      const lev = Math.max(1, toNum(p.leverage));
-                      const liveMark = livePrices.prices[p.symbol];
-                      const mark = liveMark ?? toNum(p.mark_price);
-                      const notional = liveMark && qty > 0 ? qty * liveMark : toNum(p.notional_value);
-                      const upnl =
-                        liveMark && entry > 0 && qty > 0
-                          ? p.position_side === 'LONG'
-                            ? (liveMark - entry) * qty
-                            : (entry - liveMark) * qty
-                          : toNum(p.unrealized_pnl);
-                      // Match Binance Futures Cross ROE denominator: qty * markPrice / leverage
-                      const marginBasis = mark > 0 && qty > 0 ? (mark * qty) / lev : 0;
-                      const roePct = liveMark && marginBasis > 0 ? (upnl / marginBasis) * 100 : toNum(p.unrealized_pnl_pct);
-                      const acctBal = toNum(trader.margin_balance);
-                      const acctPct = acctBal > 0 ? (upnl / acctBal) * 100 : null;
-                      // Keep (pct, pnl) as coherent pairs matching backend update_mfe_mae
-                      const prevMfePct = toNum(p.mfe_pct);
-                      const prevMfePnl = toNum(p.mfe_pnl);
-                      const useLiveMfe = roePct > prevMfePct || (roePct === prevMfePct && upnl > prevMfePnl);
-                      const maxMfePct = useLiveMfe ? Math.max(roePct, 0) : Math.max(prevMfePct, 0);
-                      const maxMfePnl = useLiveMfe ? Math.max(upnl, 0) : Math.max(prevMfePnl, 0);
-                      const prevMaePct = toNum(p.mae_pct);
-                      const prevMaePnl = toNum(p.mae_pnl);
-                      const useLiveMae = roePct < prevMaePct || (roePct === prevMaePct && upnl < prevMaePnl);
-                      const maxMaePct = useLiveMae ? Math.min(roePct, 0) : Math.min(prevMaePct, 0);
-                      const maxMaePnl = useLiveMae ? Math.min(upnl, 0) : Math.min(prevMaePnl, 0);
-                      return (
-                        <tr key={p.lifecycle_id} className="border-b border-[#EBE6DF] last:border-b-0">
-                          <td className="py-3 px-4">
-                            <div className="flex items-center gap-2">
-                              <DirectionBadge side={p.position_side} />
-                              <span className="num text-[13.5px] font-medium text-[#141413]">{p.symbol}</span>
-                              <span className="num text-[11px] text-[#6C6A64]">{p.leverage}x · {p.isolated ? '逐仓' : '全仓'}</span>
-                            </div>
-                          </td>
-                          <td className="py-3 px-3 text-right">
-                            <div className="num text-[13px] text-[#141413]">{fmtQty(qty)}</div>
-                            <div className="num text-[11px] text-[#8E8B82]">{fmtUsd(notional, { compact: true })}</div>
-                          </td>
-                          <td className="py-3 px-3 text-right">
-                            <div className="num text-[12.5px] text-[#141413]">{fmtPrice(entry)}</div>
-                            <div className="num text-[11px] text-[#6C6A64]">{fmtPrice(mark)}</div>
-                          </td>
-                          <td className="py-3 px-3 text-right">
-                            <div className={`num text-[13.5px] font-medium ${pnlColor(upnl)}`}>
-                              {fmtUsd(upnl, { signed: true })}
-                            </div>
-                            <div className={`num text-[11px] ${pnlColor(roePct)}`}>
-                              保证金 {fmtPct(roePct, { signed: true })}
-                              {p.is_estimated && lev === 1 ? <span className="text-[#8E8B82] ml-1">(1x)</span> : null}
-                            </div>
-                            {acctPct !== null ? (
-                              <div
-                                className="num text-[10.5px] text-[#6C6A64]"
-                                title={`占当前保证金余额 ${fmtUsd(acctBal, { compact: true })}`}
-                              >
-                                账户 {fmtPct(acctPct, { signed: true })}
-                              </div>
-                            ) : null}
-                          </td>
-                          <td className="py-3 px-3 text-right">
-                            <div
-                              className="num text-[12px] text-[#228B67]"
-                              title={`最大浮盈 (MFE) · 峰值时间 ${fmtUtc8(p.mfe_at)} ${tzLabel}`}
-                            >
-                              最高 +{Math.abs(maxMfePct).toFixed(1)}% ({fmtUsd(maxMfePnl, { signed: true, compact: true })})
-                            </div>
-                            <div
-                              className="num text-[11.5px] text-[#C64545]"
-                              title={`最大浮亏 (MAE) · 谷底时间 ${fmtUtc8(p.mae_at)} ${tzLabel}`}
-                            >
-                              最深 -{Math.abs(maxMaePct).toFixed(1)}% ({fmtUsd(maxMaePnl, { signed: true, compact: true })})
-                            </div>
-                          </td>
-                          <td className="py-3 px-3 text-right num text-[12.5px] text-[#3D3D3A]" title={`开仓于 ${fmtUtc8(p.opened_at)} ${tzLabel}`}>
-                            {fmtDurationFrom(p.opened_at)}
-                          </td>
-                          <td className="py-3 px-4">
-                            <div className="flex flex-wrap gap-1">
-                              {p.is_estimated ? <ContextTag label="估算仓位" /> : null}
-                              {p.behavior_tags.filter((x) => x !== '估算仓位').map((tag) => (
-                                <ContextTag key={tag} label={tag} />
-                              ))}
-                              {!p.is_estimated && p.behavior_tags.length === 0 ? (
-                                <span className="text-[11.5px] text-[#8E8B82]">—</span>
-                              ) : null}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
-
           {/* Buy/Sell Orders, Closed Positions & Full Transfer Ledger (Merged Tabs) */}
           <TradeRecordsSection
             subTab={tradeSubTab}
@@ -544,7 +393,7 @@ export function TraderDetailPage() {
           <section className="surface-card p-4">
             <div className="text-[15px] font-medium text-[#141413]">品种已实现盈亏（多 / 空）</div>
             <p className="text-[12px] text-[#6C6A64] mt-0.5">
-              按历史已平仓位汇总，兼容全部永续合约与多品类标的（无币种白名单限制）。
+              按 {range} 内已确认平仓的合约汇总。
             </p>
             <div className="mt-3">
               <SymbolPnlChart rows={analytics.symbol_pnl} />
@@ -555,9 +404,9 @@ export function TraderDetailPage() {
           <section className="surface-card p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <div className="text-[15px] font-medium text-[#141413]">现存跟单者画像（按入场日）</div>
+                <div className="text-[15px] font-medium text-[#141413]">现存跟单者画像（{range} 内入场）</div>
                 <div className="num text-[12px] text-[#6C6A64] mt-0.5">
-                  累计 {analytics.copyist_cohorts.total_copiers} · 现存 {analytics.copyist_cohorts.active_copiers} · 已观测离场 {analytics.copyist_cohorts.exited_copiers}
+                  已观测 {analytics.copyist_cohorts.total_copiers} · 现存 {analytics.copyist_cohorts.active_copiers} · 已观测离场 {analytics.copyist_cohorts.exited_copiers}
                 </div>
               </div>
             </div>
@@ -577,6 +426,7 @@ export function TraderDetailPage() {
           {/* 3. MFE / MAE Analysis */}
           <section className="surface-card p-4">
             <div className="text-[15px] font-medium text-[#141413]">持仓过程波动与扛单深度（MFE / MAE）</div>
+            <div className="mt-0.5 mb-2 text-[12px] text-[#6C6A64]">{range} 内平仓 · {analytics.mfe_mae.sample_count} 笔有效样本</div>
             <div className="mt-2 grid grid-cols-4 gap-2 text-[11.5px]">
               <div className="rounded-[8px] bg-[#FAF9F5] border border-[#EBE6DF] p-2">
                 <div className="text-[#8E8B82]">中位 MFE</div>
@@ -620,7 +470,7 @@ export function TraderDetailPage() {
               <div>
                 <div className="text-[15px] font-medium text-[#141413]">开仓时段分布（{analytics.entry_hours.timezone || tzLabel}）</div>
                 <div className="num text-[12px] text-[#6C6A64] mt-0.5">
-                  工作日 {analytics.entry_hours.weekday_pct}% · 周末 {analytics.entry_hours.weekend_pct}% · 共 {analytics.entry_hours.total_entries} 笔
+                  {range} 内开仓且已平仓 {analytics.entry_hours.total_entries} 笔 · 工作日 {analytics.entry_hours.weekday_pct}% · 周末 {analytics.entry_hours.weekend_pct}%
                 </div>
               </div>
             </div>
@@ -819,35 +669,143 @@ export function TraderDetailPage() {
   );
 }
 
+function PositionsPanel({ positions, equity, live, tzLabel }: {
+  positions: ActivePosition[];
+  equity: number;
+  live: ReturnType<typeof useLivePrices>;
+  tzLabel: string;
+}) {
+  const floating = positions.reduce((sum, p) => sum + toNum(p.unrealized_pnl), 0);
+  const notional = positions.reduce((sum, p) => sum + toNum(p.notional_value), 0);
+  const pctOfAccount = (n: number) => equity > 0 ? n / equity * 100 : null;
+  const columns = ['合约 / 数量', '开仓名义 / 占比', '均价 / 标记价', '预估强平 / 距离', '浮盈亏 / 占账户', '最大浮盈 / 浮亏', '持仓时长'];
+  return (
+    <section className="surface-card overflow-hidden">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-3 bg-[#F5F0E8] border-b border-[#E6DFD8]">
+        <h2 className="text-[14px] font-medium">当前持仓 <span className="num text-[#6C6A64]">{positions.length}</span></h2>
+        {live && (
+          <span className="num text-[11px] text-[#1D7455]" title={live.source === 'ws' ? 'Binance WebSocket' : 'Binance REST'}>
+            {live.complete ? '1s 实时' : '部分实时'} · {fmtUtc8(new Date(live.updatedAt).toISOString(), false)}
+          </span>
+        )}
+        <div className="flex flex-wrap gap-x-5 gap-y-1 text-[12px] text-[#6C6A64] lg:ml-auto">
+          <span>账户权益 <strong className="num font-medium text-[#141413]">{fmtUsd(equity, { decimals: 2 })}</strong></span>
+          {positions.length > 0 && <>
+            <span>当前名义占比 <strong className="num font-medium text-[#141413]">{fmtPct(pctOfAccount(notional), { decimals: 2 })}</strong></span>
+            <span>总浮盈亏 <strong className={`num font-medium ${pnlColor(floating)}`}>
+              {fmtUsd(floating, { signed: true })}（{fmtPct(pctOfAccount(floating), { signed: true, decimals: 2 })}）
+            </strong></span>
+          </>}
+        </div>
+      </div>
+      {positions.length === 0 ? (
+        <div className="p-8 text-center text-[13px] text-[#8E8B82]">当前无活跃持仓</div>
+      ) : (
+        <>
+          <table className="block w-full lg:table text-right border-collapse">
+            <thead className="hidden lg:table-header-group">
+              <tr className="bg-[#FAF9F5] border-b border-[#E6DFD8] text-[11.5px] text-[#6C6A64]">
+                {columns.map(label => <th key={label} className="px-3 py-2.5 font-medium first:text-left">{label}</th>)}
+              </tr>
+            </thead>
+            <tbody className="block lg:table-row-group">
+              {positions.map(p => {
+                const pnl = toNum(p.unrealized_pnl);
+                const peak = Math.max(pnl, toNum(p.mfe_pnl));
+                const trough = Math.min(pnl, toNum(p.mae_pnl));
+                return (
+                  <tr key={p.lifecycle_id} className="grid grid-cols-2 gap-y-3 p-4 text-left sm:grid-cols-3 lg:table-row lg:text-right border-b border-[#EBE6DF] num text-[13px] [&>td]:min-w-0 lg:[&>td]:px-3 lg:[&>td]:py-3">
+                    <td className="col-span-full text-left">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <DirectionBadge side={p.position_side} />
+                        <strong className="font-medium">{p.symbol}</strong>
+                        <span className="text-[11px] text-[#6C6A64]">{p.isolated ? '逐仓' : p.is_estimated ? '按全仓估算' : '全仓'}</span>
+                      </div>
+                      <div className="mt-1 text-[11.5px] text-[#6C6A64]" title={`当前名义金额 ${fmtUsd(p.notional_value)}`}>数量 {fmtQty(p.quantity)}</div>
+                    </td>
+                    <td>
+                      <div className="lg:hidden text-[11px] text-[#6C6A64]">{columns[1]}</div>
+                      <div>{fmtUsd(p.entry_notional, { decimals: 2 })}</div>
+                      <div className="font-medium text-[#97533E]">
+                        {p.entry_pct_estimated && p.entry_notional_pct != null && <span className="text-[10.5px] mr-1">按当前权益</span>}
+                        {fmtPct(p.entry_notional_pct, { decimals: 2 })}
+                      </div>
+                    </td>
+                    <td>
+                      <div className="lg:hidden text-[11px] text-[#6C6A64]">{columns[2]}</div>
+                      <div>{fmtPrice(p.entry_price)}</div>
+                      <div className="text-[12px] text-[#6C6A64]">{fmtPrice(p.mark_price)}</div>
+                    </td>
+                    <td>
+                      <div className="lg:hidden text-[11px] text-[#6C6A64]">{columns[3]}</div>
+                      <div className="font-medium">{fmtPrice(p.liquidation_price)}</div>
+                      <div className="text-[12px] text-[#995F12]">
+                        {p.liquidation_reason ?? `${p.position_side === 'LONG' ? '↓' : '↑'} ${fmtPct(p.liquidation_distance_pct, { decimals: 2 })}`}
+                      </div>
+                    </td>
+                    <td className={pnlColor(pnl)}>
+                      <div className="lg:hidden text-[11px] text-[#6C6A64]">{columns[4]}</div>
+                      <div>{fmtUsd(pnl, { signed: true, decimals: 2 })}</div>
+                      <div className="text-[12px]">{fmtPct(p.account_pnl_pct, { signed: true, decimals: 2 })}</div>
+                    </td>
+                    <td className="text-[12px]">
+                      <div className="lg:hidden text-[11px] text-[#6C6A64]">{columns[5]}</div>
+                      <div className="text-[#228B67]" title={`峰值 ${fmtUtc8(p.mfe_at)} ${tzLabel} · ROE ${fmtPct(p.mfe_pct)}`}>{fmtUsd(peak, { signed: true })}</div>
+                      <div className="text-[#C64545]" title={`谷底 ${fmtUtc8(p.mae_at)} ${tzLabel} · ROE ${fmtPct(p.mae_pct)}`}>{fmtUsd(trough, { signed: true })}</div>
+                    </td>
+                    <td className="text-[12px]" title={`开仓于 ${fmtUtc8(p.opened_at)} ${tzLabel}`}>
+                      <div className="lg:hidden text-[11px] text-[#6C6A64]">{columns[6]}</div>
+                      {fmtDurationFrom(p.opened_at)}
+                      <div className="flex flex-wrap gap-1 mt-1 lg:justify-end">
+                        {p.behavior_tags.map(tag => <ContextTag key={tag} label={tag} />)}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <div className="flex items-start gap-1.5 px-4 py-2.5 text-[11.5px] leading-relaxed text-[#6C6A64]">
+            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.5} />
+            开仓占比按每次开仓、加仓时的参考权益累计，减仓按比例扣减。全仓强平价假设其他合约标记价不变，按币安公开维持保证金档位估算。
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function performanceTone(value: string | null) {
+  if (value == null) return 'default';
+  return toNum(value) >= 0 ? 'profit' : 'loss';
+}
+
 function ForensicTopSection({
   analytics,
   equity,
   range,
   onRangeChange,
 }: {
-  analytics: AnalyticsData;
+  analytics?: AnalyticsData;
   equity?: EquityCashflow;
-  range: '7D' | '30D' | '90D' | '180D';
-  onRangeChange: (r: '7D' | '30D' | '90D' | '180D') => void;
+  range: PerformanceRange;
+  onRangeChange: (r: PerformanceRange) => void;
 }) {
-  const { kpis } = analytics;
-  const ratio = toNum(kpis.in_position_deposit_ratio_pct);
+  const kpis = analytics?.kpis;
+  const ratio = toNum(kpis?.in_position_deposit_ratio_pct);
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {kpis ? <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
-          label="累计 PnL (30D)"
-          value={fmtUsd(kpis.cumulative_pnl_30d, { signed: true, compact: true })}
-          tone={toNum(kpis.cumulative_pnl_30d) >= 0 ? 'profit' : 'loss'}
-          sub={
-            <span className="num">
-              7D {fmtUsd(kpis.pnl_7d, { signed: true, compact: true })} · MDD -{Math.abs(toNum(kpis.mdd_30d)).toFixed(1)}%
-            </span>
-          }
+          label={`累计 PnL（${range}）`}
+          value={fmtUsd(kpis.cumulative_pnl, { signed: true, compact: true })}
+          tone={performanceTone(kpis.cumulative_pnl)}
+          sub={<span className="num">最大回撤 {fmtPct(kpis.mdd == null ? null : -Math.abs(toNum(kpis.mdd)))}</span>}
         />
         <KpiCard
-          label="展示 ROI (锁死分母)"
-          value={fmtPct(kpis.displayed_roi_30d, { signed: true })}
+          label={`币安 ROI（${range}）`}
+          value={fmtPct(kpis.displayed_roi, { signed: true, decimals: 2 })}
+          tone={performanceTone(kpis.displayed_roi)}
           sub={
             <span className="num">
               隐含分母 {fmtUsd(kpis.implied_denominator, { compact: true })} · 峰值 {fmtUsd(kpis.peak_equity, { compact: true })}
@@ -855,7 +813,7 @@ function ForensicTopSection({
           }
         />
         <KpiCard
-          label="持仓中入金占比"
+          label={`持仓中入金占比（${range}）`}
           value={fmtPct(kpis.in_position_deposit_ratio_pct)}
           tone={ratio >= 50 ? 'loss' : ratio >= 25 ? 'risk' : 'default'}
           highlight={ratio >= 50}
@@ -871,19 +829,12 @@ function ForensicTopSection({
           }
         />
         <KpiCard
-          label="全部跟单者 PnL"
+          label={`跟单者 PnL（${range}）`}
           value={fmtUsd(kpis.total_copiers_pnl, { signed: true, compact: true })}
-          tone={toNum(kpis.total_copiers_pnl) >= 0 ? 'profit' : 'loss'}
-          sub={
-            <span className="num">
-              现存 {fmtUsd(kpis.active_copiers_pnl, { signed: true, compact: true })} ·{' '}
-              <span title="按「交易所跟单者总 PnL − 现存 Top N 累计 PnL」推算的残差，不等同于已观测离场人数之和">
-                推算离场 {fmtUsd(kpis.exited_copiers_pnl, { signed: true, compact: true })}
-              </span>
-            </span>
-          }
+          tone={performanceTone(kpis.total_copiers_pnl)}
+          sub={kpis.total_copiers_pnl == null ? '等待周期数据同步' : '币安全部跟单者汇总'}
         />
-      </div>
+      </div> : <div className="h-28 rounded-[12px] bg-[#EFE9DE] animate-pulse" />}
 
       <section className="surface-card p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -893,10 +844,11 @@ function ForensicTopSection({
             </div>
           </div>
           <div className="inline-flex rounded-[8px] border border-[#E6DFD8] bg-[#FAF9F5] p-0.5">
-            {(['7D', '30D', '90D', '180D'] as const).map((r) => (
+            {performanceRanges.map((r) => (
               <button
                 key={r}
                 type="button"
+                aria-pressed={range === r}
                 onClick={() => onRangeChange(r)}
                 className={`num h-[26px] px-2.5 rounded-[6px] text-[11.5px] cursor-pointer ${
                   range === r ? 'bg-[#E8E0D2] text-[#141413] font-medium' : 'text-[#6C6A64]'
@@ -1149,7 +1101,7 @@ function TradeRecordsSection({
       {subTab === 'orders' ? (
         displayOrders.length === 0 ? (
           <div className="p-8 text-center text-[13px] text-[#8E8B82]">
-            暂无买卖成交记录（后台正在按币安限频自动回补，请稍候刷新）。
+            暂无买卖成交记录，后台同步后会自动更新。
           </div>
         ) : (
           <div className="overflow-x-auto">

@@ -217,6 +217,13 @@ class ActivePositionOut(BaseModel):
     unrealized_pnl: str
     unrealized_pnl_pct: str
     notional_value: str
+    entry_notional: str | None
+    entry_notional_pct: str | None
+    entry_pct_estimated: bool
+    account_pnl_pct: str | None
+    liquidation_price: str | None
+    liquidation_distance_pct: str | None
+    liquidation_reason: str | None
     is_estimated: bool
     behavior_tags: list[str]
     opened_at: str
@@ -406,6 +413,7 @@ class EquityCashflowOut(BaseModel):
 
 class AnalyticsOut(BaseModel):
     trader_id: str
+    range: str
     kpis: dict[str, Any]
     locked_denominator: dict[str, str | None]
     cashflow_stats: dict[str, Any]

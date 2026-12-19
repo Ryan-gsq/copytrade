@@ -112,6 +112,27 @@ def test_demo_seed_endpoints(tmp_path: Path) -> None:
         assert any(s["symbol"] == "SOXLUSDT" for s in an["symbol_pnl"])
         assert "Top N" in an["copyist_cohorts"]["coverage_note"]
         assert "K 线" in an["mfe_mae"]["sampling_note"]
+        assert an["range"] == "30D"
+        assert an["kpis"]["displayed_roi"] == "1393.4"
+        for period in ("7D", "30D", "90D", "180D"):
+            params = {"range": period, "tz": "America/New_York"}
+            report = tc.get("/api/traders/binance:demo-nomal/analytics", params=params).json()
+            curve = tc.get("/api/traders/binance:demo-nomal/equity-cashflow", params=params).json()
+            assert report["range"] == curve["range"] == period
+            assert report["kpis"]["cumulative_pnl"] == curve["points"][-1]["cumulative_pnl"]
+            assert report["kpis"]["displayed_roi"] == report["locked_denominator"]["displayed_roi_pct"]
+            if period == "7D":
+                assert len(curve["points"]) == 7
+                assert curve["points"][0]["cumulative_pnl"] == curve["points"][0]["daily_pnl_change"]
+                assert report["kpis"]["displayed_roi"] == "57.56"
+                assert report["kpis"]["mdd"] == "26.2"
+                assert report["kpis"]["total_copiers_pnl"] == "18500"
+                assert report["copyist_cohorts"]["active_copiers"] == 120
+                assert len(report["copyist_cohorts"]["cohorts"]) == 2
+                assert report["cashflow_stats"]["total_deposit"] == "0"
+                assert report["mfe_mae"]["sample_count"] < an["mfe_mae"]["sample_count"]
+                assert report["entry_hours"]["total_entries"] < an["entry_hours"]["total_entries"]
+                assert report["symbol_pnl"] != an["symbol_pnl"]
 
         feed = tc.get("/api/feed?topics=risk").json()
         assert any(e["id"] == "evt:demo:lz-transfer-2000" for e in feed["items"])

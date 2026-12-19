@@ -1,7 +1,47 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import Any
+
+from .types import EventAction, d_str
+
+
+def risk_summary(action: str, fields: dict[str, Any]) -> str:
+    """Keep the same event-time numbers in the feed, Telegram and Web Push."""
+    parts = []
+    if fields.get("portfolio_notional_pct") is not None:
+        parts.append(f"持仓名义占比 {fields['portfolio_notional_pct']}%")
+    if fields.get("nearest_symbol"):
+        side = "多" if fields["nearest_side"] == "LONG" else "空"
+        parts.append(f"距强平最近 {fields['nearest_symbol']} {side}")
+    if fields.get("change_notional") is not None:
+        labels: dict[str, str] = {
+            EventAction.OPEN: "开仓名义",
+            EventAction.REVERSE: "反手新仓名义",
+            EventAction.ADD: "本次加仓名义",
+            EventAction.REDUCE: "本次减仓名义",
+            EventAction.CLOSE: "平仓名义",
+        }
+        label = labels.get(action, "本次名义")
+        if fields.get("reference_price"):
+            label += "估值"
+        change = f"{label} {fields['change_notional']} U"
+        if fields.get("change_notional_pct") is not None:
+            change += f"（{fields['change_notional_pct']}%）"
+        parts.append(change)
+    if fields.get("entry_notional_pct") is not None and action not in (EventAction.OPEN, EventAction.REVERSE):
+        label = "按当前权益估算" if fields.get("entry_pct_estimated") else "累计开仓占比"
+        parts.append(f"{label} {fields['entry_notional_pct']}%")
+    if fields.get("liquidation_price") is not None:
+        price = Decimal(fields["liquidation_price"])
+        shown = d_str(price, 2 if price >= 1000 else 4 if price >= 1 else 8)
+        parts.append(f"全仓预估强平 {shown}（距 {fields['liquidation_distance_pct']}%）")
+    elif fields.get("liquidation_reason"):
+        parts.append(f"全仓预估强平 —（{fields['liquidation_reason']}）")
+    if fields.get("account_pnl_pct") is not None:
+        parts.append(f"盈亏占账户 {fields['account_pnl_pct']}%")
+    return " · ".join(parts)
 
 
 def format_telegram_message(
@@ -21,7 +61,9 @@ def format_telegram_message(
     lines = [f"[{topic_label}] {trader_name} · {title}", summary]
     if payload.get("merge_count", 1) > 1:
         lines.append(f"窗口合并：{payload['merge_count']} 笔 · {payload.get('merge_window_seconds', 15)}s")
-    if payload.get("symbol"):
+    if payload.get("account_equity") is not None:
+        lines.append(f"参考权益 {payload['account_equity']} USDT")
+    elif payload.get("symbol"):
         side_cn = "多" if payload.get("position_side") == "LONG" else "空" if payload.get("position_side") == "SHORT" else ""
         qty_b = payload.get("qty_before")
         qty_a = payload.get("qty_after")

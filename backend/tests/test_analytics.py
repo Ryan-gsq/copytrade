@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -29,7 +30,7 @@ from app.services.ingest import ingest_copyist_snapshot
 
 def test_locked_denominator_and_in_position_deposit_ratio() -> None:
     locked = compute_locked_denominator_roi(
-        pnl_30d=Decimal("10000"),
+        pnl=Decimal("10000"),
         displayed_roi_pct=Decimal("1000"),
         current_balance=Decimal("5000"),
         peak_balance=Decimal("20000"),
@@ -168,11 +169,9 @@ def test_copyist_partial_snapshot_skips_diff(session_factory: sessionmaker[Sessi
 
     coh = aggregate_copyist_cohorts(
         rows=[CopierLifecycleRow("c1", "active", 500, Decimal("120"), Decimal("12"))],
-        now_ms=4000,
+        end_ms=4000,
+        days=7,
         observation_start_ms=1000,
-        exchange_total_copier_pnl=Decimal("70"),
-        exchange_current_copy_count=1,
-        exchange_total_copy_count=2,
     )
     assert "Top N" in str(coh["coverage_note"])
     assert coh["observation_start_at"] is not None
@@ -243,6 +242,128 @@ def test_reconstruct_hidden_positions_from_orders() -> None:
     assert "ETHUSDT" in untrusted
 
 
+@pytest.mark.parametrize("has_partial", [True, False])
+def test_hidden_replay_stops_at_independent_soxl_cycle(has_partial: bool) -> None:
+    symbol = "SOXLUSDT"
+    history = [{"symbol": symbol, "status": "Partially Closed", "side": "SHORT", "opened": 5000}]
+    # The first closed cycle is missing 1,000 buys. Its last order settled late,
+    # before a separate, fully closed short and the current position.
+    fills = [
+        (1000, 1000, "SELL", "20965.1", "42"),
+        (1900, 2100, "BUY", "19965.1", "43"),
+        (3000, 3000, "SELL", "5000", "44"),
+        (4000, 4000, "BUY", "5000", "43"),
+        (5000, 5000, "SELL", "10000", "44.9"),
+        (5100, 5100, "SELL", "10000", "44.947784"),
+        (5200, 5200, "BUY", "4000", "44"),
+    ]
+    orders = [
+        {
+            "symbol": symbol, "position_side": "BOTH", "side": side, "executed_qty": qty,
+            "avg_price": price, "order_time_ms": placed, "order_update_time_ms": updated,
+        }
+        for placed, updated, side, qty, price in fills
+    ]
+    untrusted: set[str] = set()
+    items, one_way = reconstruct_hidden_positions(
+        history if has_partial else [], {}, orders=orders, oldest_order_ms=1000,
+        closed_windows_by_symbol={symbol: [(1000, 2000, "SHORT"), (3000, 4000, "SHORT")]},
+        last_all_closed_by_symbol={symbol: 4000}, untrusted_out=untrusted,
+    )
+    (position,) = items
+    assert position.quantity == Decimal("16000")
+    assert position.position_side == "SHORT"
+    assert position.entry_price == Decimal("44.923892")
+    assert position.opened_at_ms == 5000
+    assert one_way == {symbol}
+    assert not untrusted
+
+
+@pytest.mark.parametrize("has_partial", [True, False])
+def test_hidden_replay_clears_residual_before_same_ms_reopen(has_partial: bool) -> None:
+    symbol = "SOXLUSDT"
+    history = [{"symbol": symbol, "status": "Partially Closed", "side": "SHORT", "opened": 2000}]
+    orders = [
+        {"symbol": symbol, "side": "SELL", "executed_qty": "2000", "avg_price": "42", "order_update_time_ms": 1000},
+        {"symbol": symbol, "side": "SELL", "executed_qty": "16000", "avg_price": "45", "order_update_time_ms": 2000},
+        {"symbol": symbol, "side": "BUY", "executed_qty": "1000", "avg_price": "41", "order_update_time_ms": 2000, "realized_pnl": "1000"},
+    ]
+    items, _ = reconstruct_hidden_positions(
+        history if has_partial else [], {}, orders=orders,
+        closed_windows_by_symbol={symbol: [(1000, 2000, "SHORT")]},
+    )
+    (position,) = items
+    assert position.quantity == Decimal("16000")
+    assert position.position_side == "SHORT"
+    assert position.entry_price == Decimal("45")
+    assert position.opened_at_ms == 2000
+
+
+@pytest.mark.parametrize("has_partial", [True, False])
+def test_hidden_replay_matches_opening_fill_one_ms_before_position_timestamp(has_partial: bool) -> None:
+    symbol = "SOXLUSDT"
+    history = [{"symbol": symbol, "status": "Partially Closed", "side": "LONG", "opened": 1000}]
+    orders = [
+        {"symbol": symbol, "side": "BUY", "executed_qty": "500", "avg_price": "39", "order_update_time_ms": 999},
+        {"symbol": symbol, "side": "SELL", "executed_qty": "250", "avg_price": "40", "order_update_time_ms": 1500},
+        {"symbol": symbol, "side": "SELL", "executed_qty": "250", "avg_price": "41", "order_update_time_ms": 2000},
+    ]
+    items, _ = reconstruct_hidden_positions(
+        history if has_partial else [], {}, orders=orders[:2] if has_partial else orders,
+        closed_windows_by_symbol={} if has_partial else {symbol: [(1000, 2000, "LONG")]},
+    )
+    if has_partial:
+        (position,) = items
+        assert position.position_side == "LONG"
+        assert position.quantity == Decimal("250")
+        assert position.entry_price == Decimal("39")
+    else:
+        assert items == []
+
+
+def test_hidden_replay_excludes_previous_close_one_ms_before_open() -> None:
+    symbol = "SOXLUSDT"
+    items, _ = reconstruct_hidden_positions(
+        [{"symbol": symbol, "status": "Partially Closed", "side": "LONG", "opened": 2001}], {},
+        orders=[
+            {"symbol": symbol, "side": "BUY", "executed_qty": "500", "avg_price": "39", "order_update_time_ms": 2000},
+            {"symbol": symbol, "side": "BUY", "executed_qty": "100", "avg_price": "40", "order_update_time_ms": 2001},
+        ],
+        closed_windows_by_symbol={symbol: [(1000, 2000, "SHORT")]},
+    )
+    (position,) = items
+    assert position.quantity == Decimal("100")
+
+
+def test_hidden_replay_truncated_before_delayed_closing_fill() -> None:
+    symbol = "SOXLUSDT"
+    untrusted: set[str] = set()
+    items, _ = reconstruct_hidden_positions(
+        [], {}, oldest_order_ms=3000, untrusted_out=untrusted,
+        orders=[{
+            "symbol": symbol, "side": "SELL", "executed_qty": "6401.67", "avg_price": "41.88",
+            "order_time_ms": 4000, "order_update_time_ms": 12074,
+        }],
+        closed_windows_by_symbol={symbol: [(1000, 5000, "LONG")]},
+    )
+    assert items == []
+    assert untrusted == {symbol}
+
+
+def test_hidden_replay_flip_one_ms_before_shared_boundary() -> None:
+    symbol = "KORUUSDT"
+    items, _ = reconstruct_hidden_positions(
+        [], {},
+        orders=[
+            {"symbol": symbol, "side": "SELL", "executed_qty": "20000", "avg_price": "9", "order_update_time_ms": 1000},
+            {"symbol": symbol, "side": "BUY", "executed_qty": "40000", "avg_price": "8", "order_update_time_ms": 1999, "realized_pnl": "20000"},
+            {"symbol": symbol, "side": "SELL", "executed_qty": "20000", "avg_price": "9", "order_update_time_ms": 3000},
+        ],
+        closed_windows_by_symbol={symbol: [(1000, 2000, "SHORT"), (2000, 3000, "LONG")]},
+    )
+    assert items == []
+
+
 def test_reconstruct_hidden_positions_one_way_flips() -> None:
     # P0-2 Case A (KORUUSDT): single SELL 20000 at exact closed_at_ms flips LONG 17853.77 -> SHORT 2146.23
     closed_wins = {"KORUUSDT": [(1000, 5000, "LONG")]}
@@ -277,7 +398,7 @@ def test_reconstruct_hidden_positions_one_way_flips() -> None:
 
 def test_locked_roi_sign_mismatch_and_peak_consistency() -> None:
     locked = compute_locked_denominator_roi(
-        pnl_30d=Decimal("100"),
+        pnl=Decimal("100"),
         displayed_roi_pct=Decimal("-50"),  # sign mismatch -> None
         current_balance=Decimal("200"),
         peak_balance=Decimal("100"),

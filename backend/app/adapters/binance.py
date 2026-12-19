@@ -11,7 +11,9 @@ from typing import Any
 
 import httpx
 
+from ..domain.analytics import PERFORMANCE_DAYS
 from ..domain.identity import PortfolioKey
+from ..domain.position_risk import Schedules, Tier
 from ..domain.types import ZERO, PositionSnapshotItem, TransferFact, to_decimal
 from ..ports.exchange import (
     ExchangeCapabilities,
@@ -198,7 +200,7 @@ class BinanceAdapter:
     async def get_performance(
         self, portfolio_id: str, *, time_range: str = "30D", proxy_url: str | None = None
     ) -> tuple[dict[str, Any], int]:
-        tr = time_range if time_range in {"7D", "30D", "90D", "180D"} else "30D"
+        tr = time_range if time_range in PERFORMANCE_DAYS else "30D"
         data, latency = await self._request_bapi(
             "GET",
             "/bapi/futures/v1/public/future/copy-trade/lead-portfolio/performance",
@@ -206,6 +208,42 @@ class BinanceAdapter:
             proxy_url=proxy_url,
         )
         return (data if isinstance(data, dict) else {}), latency
+
+    async def get_maintenance_schedules(self, *, proxy_url: str | None = None) -> tuple[Schedules, int]:
+        data, latency = await self._request_bapi(
+            "GET", "/bapi/futures/v1/friendly/future/common/brackets", proxy_url=proxy_url,
+        )
+        rows = data.get("brackets") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise InvalidPayloadError("维持保证金档位结构异常")
+        schedules: Schedules = {}
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("riskBrackets"), list):
+                continue
+            symbol = str(row.get("symbol") or "").upper()
+            tiers: list[Tier] = []
+            for raw in row["riskBrackets"]:
+                if not isinstance(raw, dict):
+                    break
+                tier = Tier(
+                    to_decimal(raw.get("bracketNotionalFloor"), Decimal(-1)),
+                    to_decimal(raw.get("bracketNotionalCap")),
+                    to_decimal(raw.get("bracketMaintenanceMarginRate")),
+                    to_decimal(raw.get("cumFastMaintenanceAmount"), Decimal(-1)),
+                )
+                if (
+                    tier.floor != (tiers[-1].cap if tiers else ZERO)
+                    or tier.cap <= tier.floor or not ZERO < tier.rate < 1
+                    or not ZERO <= tier.deduction <= tier.floor * tier.rate
+                ):
+                    break
+                tiers.append(tier)
+            else:
+                if tiers and symbol:
+                    schedules[symbol] = tiers
+        if not schedules:
+            raise InvalidPayloadError("未获取有效维持保证金档位")
+        return schedules, latency
 
     async def get_positions(
         self, portfolio_id: str, *, proxy_url: str | None = None
@@ -245,7 +283,7 @@ class BinanceAdapter:
                     entry_price=to_decimal(row.get("entryPrice")),
                     mark_price=to_decimal(row.get("markPrice")),
                     leverage=to_decimal(row.get("leverage"), Decimal("1")),
-                    isolated=bool(row.get("isolated", False)),
+                    isolated=str(row.get("isolated", False)).lower() in {"true", "isolated", "1"},
                     unrealized_pnl=upnl,
                     notional_value=to_decimal(row.get("notionalValue")),
                     is_estimated=False,
@@ -403,7 +441,7 @@ class BinanceAdapter:
             params={
                 "dataType": data_type if data_type in {"PNL", "ROI"} else "PNL",
                 "portfolioId": portfolio_id,
-                "timeRange": time_range if time_range in {"7D", "30D", "90D", "180D"} else "30D",
+                "timeRange": time_range if time_range in PERFORMANCE_DAYS else "30D",
             },
             proxy_url=proxy_url,
         )

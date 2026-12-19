@@ -1,22 +1,29 @@
 import { useEffect, useMemo, useState } from 'react';
+import type { ActivePosition } from '../api/types';
 
-export function useLivePrices(symbols: string[], enabled: boolean) {
+interface LivePortfolio {
+  traderId: string;
+  equity: string;
+  positions: ActivePosition[];
+  source: 'ws' | 'rest';
+  updatedAt: number;
+  complete: boolean;
+}
+
+export function useLivePrices(traderId: string, symbols: string[], enabled: boolean) {
   const key = useMemo(
     () => Array.from(new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))).sort().join(','),
     [symbols]
   );
-  const [prices, setPrices] = useState<Record<string, number>>({});
-  const [connected, setConnected] = useState(false);
-  const [source, setSource] = useState<'ws' | 'rest'>('ws');
-  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [live, setLive] = useState<LivePortfolio | null>(null);
 
   useEffect(() => {
     if (!enabled || !key) {
-      setConnected(false);
-      setPrices({});
+      setLive(null);
       return;
     }
-    const es = new EventSource(`/api/prices/stream?symbols=${encodeURIComponent(key)}`, {
+    const params = new URLSearchParams({ symbols: key, trader_id: traderId });
+    const es = new EventSource(`/api/prices/stream?${params}`, {
       withCredentials: true,
     });
     es.addEventListener('prices', (evt) => {
@@ -26,34 +33,28 @@ export function useLivePrices(symbols: string[], enabled: boolean) {
           ts?: number;
           connected?: boolean;
           source?: 'ws' | 'rest';
+          equity?: string;
+          positions?: ActivePosition[];
         };
-        const next: Record<string, number> = {};
-        if (data.prices) {
-          for (const [sym, val] of Object.entries(data.prices)) {
-            const n = Number(val);
-            if (Number.isFinite(n) && n > 0) next[sym] = n;
-          }
+        if (!data.connected || !data.positions || !data.equity || !data.ts) {
+          setLive(null);
+          return;
         }
-        // Replace (do not merge) so individually expired symbols drop back to trusted DB snapshot prices
-        setPrices(next);
-        const hasAny = Object.keys(next).length > 0;
-        setConnected(Boolean(data.connected && hasAny));
-        if (data.source) setSource(data.source);
-        if (data.ts && hasAny) setUpdatedAt(data.ts);
+        setLive({
+          traderId, equity: data.equity, positions: data.positions,
+          source: data.source ?? 'ws', updatedAt: data.ts,
+          complete: data.positions.every(p => Boolean(data.prices?.[p.symbol])),
+        });
       } catch {
-        // ignore
+        setLive(null);
       }
     });
-    es.onerror = () => {
-      setConnected(false);
-      setPrices({});
-    };
+    es.onerror = () => setLive(null);
     return () => {
       es.close();
-      setConnected(false);
-      setPrices({});
+      setLive(null);
     };
-  }, [enabled, key]);
+  }, [enabled, key, traderId]);
 
-  return { prices, connected, source, updatedAt };
+  return enabled && live?.traderId === traderId ? live : null;
 }
