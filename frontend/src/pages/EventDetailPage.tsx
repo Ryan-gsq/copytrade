@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, ArrowRight, Send, Smartphone } from 'lucide-react';
 import { api } from '../api/client';
 import { DeliveryStatusPill, DirectionBadge, MergeChip, TopicBadge } from '../components/Badges';
-import { fmtPct, fmtPrice, fmtQty, fmtUsd, fmtUtc8, getTzLabel, pnlColor, toNum } from '../lib/format';
+import { fmtDecimal, fmtPct, fmtPrice, fmtQty, fmtUsd, fmtUtc8, getTzLabel, pnlColor, toNum } from '../lib/format';
 
 export function EventDetailPage() {
   const { id = '' } = useParams();
@@ -80,7 +80,7 @@ export function EventDetailPage() {
             <div className="mt-2 space-y-1">
               <div className="num text-[18px] font-medium text-[#141413]">
                 {String(payload.direction) === 'DEPOSIT' ? '+' : '-'}
-                {Number(payload.amount).toLocaleString('en-US')} {String(payload.coin || 'USDT')}
+                {fmtQty(String(payload.amount))} {String(payload.coin || 'USDT')}
               </div>
               {payload.equity_before ? (
                 <div className="num text-[12px] text-[#6C6A64]">
@@ -97,7 +97,7 @@ export function EventDetailPage() {
             <div className="mt-2 space-y-1">
               <div className="num text-[18px] font-medium text-[#141413]">{String(payload.symbol)}</div>
               <div className="num text-[12px] text-[#6C6A64]">
-                数量 {String(payload.qty_before ?? '0')} → {String(payload.qty_after ?? '0')}
+                数量 {fmtQty(String(payload.qty_before ?? '0'))} → {fmtQty(String(payload.qty_after ?? '0'))}
               </div>
               <div className="num text-[12px] text-[#6C6A64]">
                 {event.action === 'CLOSE' ? '参考价' : '均价'} {fmtPrice(String(payload.avg_price ?? ''))}
@@ -109,11 +109,11 @@ export function EventDetailPage() {
           ) : (
             <div className="mt-2 space-y-1">
               <div className="num text-[18px] font-medium text-[#B87414]">
-                {String(payload.value ?? '—')}
+                {fmtDecimal(payload.value)}
                 {String(payload.unit ?? '')}
               </div>
               <div className="num text-[12px] text-[#6C6A64]">
-                触发线 {String(payload.trigger ?? '—')}{String(payload.unit ?? '')}
+                触发线 {fmtDecimal(payload.trigger)}{String(payload.unit ?? '')}
               </div>
             </div>
           )}

@@ -26,6 +26,7 @@ import { SymbolPnlChart } from '../components/charts/SymbolPnlChart';
 import { useLivePrices } from '../hooks/useLivePrices';
 import {
   fmtDaysRunning,
+  fmtDecimal,
   fmtDurationFrom,
   fmtPct,
   fmtPrice,
@@ -526,10 +527,10 @@ export function TraderDetailPage() {
                         </span>
                       </td>
                       <td className="py-2.5 px-3 text-right num text-[13px] font-medium text-[#141413]">
-                        {rh.observed_value}{rh.unit}
+                        {fmtDecimal(rh.observed_value)}{rh.unit}
                       </td>
                       <td className="py-2.5 px-3 text-right num text-[12px] text-[#6C6A64]">
-                        {rh.threshold_value}{rh.unit}
+                        {fmtDecimal(rh.threshold_value)}{rh.unit}
                       </td>
                       <td className="py-2.5 px-4 text-right num text-[12px] text-[#8E8B82]">v{rh.rule_version}</td>
                     </tr>
@@ -614,12 +615,12 @@ export function TraderDetailPage() {
                       <span className="num text-[11px] text-[#8E8B82]">v{r.version}</span>
                     </div>
                     <div className="num text-[12px] text-[#6C6A64] mt-0.5">
-                      触发线 {r.trigger_value}{r.unit}
+                      触发线 {fmtDecimal(r.trigger_value)}{r.unit}
                       {r.metric === 'underwater_deposit_pct'
                         ? ' · 按单笔判定'
                         : r.metric === 'underwater_hold_hours'
                         ? ' · 翻红/平仓复位'
-                        : ` · 恢复线 ${r.recover_value}${r.unit}`}
+                        : ` · 恢复线 ${fmtDecimal(r.recover_value)}${r.unit}`}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1189,7 +1190,7 @@ function TradeRecordsSection({
                       <div className="flex items-center gap-1.5">
                         <DirectionBadge side={c.position_side} />
                         <span className="num text-[12.5px] font-medium text-[#141413]">{c.symbol}</span>
-                        <span className="num text-[11px] text-[#6C6A64]">{c.leverage}x</span>
+                        <span className="num text-[11px] text-[#6C6A64]">{fmtDecimal(c.leverage)}x</span>
                       </div>
                     </td>
                     <td className="py-2.5 px-3 text-right num text-[12px] text-[#3D3D3A]">

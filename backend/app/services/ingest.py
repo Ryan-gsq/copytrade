@@ -20,7 +20,7 @@ from ..domain.engine import (
     select_recipients,
     update_mfe_mae,
 )
-from ..domain.formatter import risk_summary
+from ..domain.formatter import format_event_numbers, risk_summary
 from ..domain.position_risk import (
     Exposure,
     Liquidation,
@@ -135,7 +135,7 @@ def publish_event_in_tx(
         symbol=symbol,
         position_side=position_side,
         title=f"【推算】{title}" if payload and payload.get("is_estimated") else title,
-        summary=summary,
+        summary=format_event_numbers(summary),
         merge_count=merge_count,
         merge_window_seconds=merge_window_seconds,
         has_risk=has_risk,

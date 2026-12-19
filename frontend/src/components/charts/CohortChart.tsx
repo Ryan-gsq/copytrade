@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import type { EChartsOption } from 'echarts';
 import type { AnalyticsData } from '../../api/types';
-import { toNum } from '../../lib/format';
+import { fmtChartAxis, toNum } from '../../lib/format';
 import { EChartBox } from './EChartBox';
 
 export function CohortChart({ cohorts }: { cohorts: AnalyticsData['copyist_cohorts']['cohorts'] }) {
@@ -43,7 +43,7 @@ export function CohortChart({ cohorts }: { cohorts: AnalyticsData['copyist_cohor
           color: '#8E8B82',
           fontSize: 10.5,
           fontFamily: 'JetBrains Mono, monospace',
-          formatter: (v: number) => (Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`),
+          formatter: fmtChartAxis,
         },
       },
       series: [

@@ -1,15 +1,8 @@
 import { useMemo } from 'react';
 import type { EChartsOption } from 'echarts';
 import type { EquityCashflow } from '../../api/types';
-import { fmtUtcDayWindowLocal, toNum } from '../../lib/format';
+import { fmtChartAxis, fmtUtcDayWindowLocal, toNum } from '../../lib/format';
 import { EChartBox } from './EChartBox';
-
-function fmtAxis(v: number): string {
-  const abs = Math.abs(v);
-  if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(abs >= 10_000_000 ? 0 : 1)}M`;
-  if (abs >= 1_000) return `${(v / 1_000).toFixed(0)}k`;
-  return `${v}`;
-}
 
 export function DualEquityChart({ data }: { data: EquityCashflow }) {
   const option = useMemo<EChartsOption>(() => {
@@ -124,7 +117,7 @@ export function DualEquityChart({ data }: { data: EquityCashflow }) {
             color: '#8E8B82',
             fontSize: 10.5,
             fontFamily: 'JetBrains Mono, monospace',
-            formatter: fmtAxis,
+            formatter: fmtChartAxis,
           },
         },
         {
@@ -136,7 +129,7 @@ export function DualEquityChart({ data }: { data: EquityCashflow }) {
             color: '#8E8B82',
             fontSize: 10,
             fontFamily: 'JetBrains Mono, monospace',
-            formatter: fmtAxis,
+            formatter: fmtChartAxis,
           },
         },
       ],

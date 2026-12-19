@@ -12,6 +12,7 @@ from ..domain.analytics import (
     compute_in_position_deposit_stats,
 )
 from ..domain.engine import resolve_effective_topic
+from ..domain.formatter import format_event_numbers
 from ..domain.types import ZERO, TargetSubscription, Topic, d_str, ms_to_iso, to_decimal
 from ..domain.valuation import position_roe_pct
 from ..models import (
@@ -205,7 +206,7 @@ def feed_event_to_out(ev: FeedEvent, deliveries: list[OutboxTask]) -> FeedEventO
         symbol=ev.symbol,
         position_side=ev.position_side,
         title=ev.title,
-        summary=ev.summary,
+        summary=format_event_numbers(ev.summary),
         merge_count=ev.merge_count,
         merge_window_seconds=ev.merge_window_seconds,
         has_risk=ev.has_risk,

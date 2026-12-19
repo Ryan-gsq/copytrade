@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import type { EChartsOption } from 'echarts';
 import type { AnalyticsData } from '../../api/types';
-import { toNum } from '../../lib/format';
+import { fmtChartAxis, toNum } from '../../lib/format';
 import { EChartBox } from './EChartBox';
 
 export function SymbolPnlChart({ rows }: { rows: AnalyticsData['symbol_pnl'] }) {
@@ -41,7 +41,7 @@ export function SymbolPnlChart({ rows }: { rows: AnalyticsData['symbol_pnl'] }) 
           color: '#8E8B82',
           fontSize: 10.5,
           fontFamily: 'JetBrains Mono, monospace',
-          formatter: (v: number) => (Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`),
+          formatter: fmtChartAxis,
         },
       },
       yAxis: {

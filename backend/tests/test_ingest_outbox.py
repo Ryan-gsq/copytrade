@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 
 import pytest
@@ -24,7 +25,7 @@ from app.models import (
 )
 from app.services.ingest import flush_due_merge_windows, ingest_position_snapshot, ingest_transfers
 from app.services.outbox import OutboxDispatcher
-from app.services.presenter import portfolio_positions
+from app.services.presenter import feed_event_to_out, portfolio_positions
 
 
 class _FakeAdapter:
@@ -82,6 +83,38 @@ def _setup_trader_and_targets(sf: sessionmaker[Session]) -> str:
         )
         s.commit()
     return tid
+
+
+def test_event_decimals_are_bounded_without_rounding_position_data(session_factory: sessionmaker[Session]) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    price = Decimal("148.6900722166666666666666666")
+    with session_factory() as s:
+        for ts, qty in enumerate(("0.12345678", "2.43215", "1.123454", "-1.567891", "0"), start=12_000):
+            ingest_position_snapshot(
+                s, trader_id=tid, one_way_symbols={"ANTUSDT"}, at_ms=ts,
+                items=[PositionSnapshotItem("ANTUSDT", "BOTH", Decimal(qty), price, Decimal("149.87654321"))],
+            )
+        events = list(s.scalars(select(FeedEvent).order_by(FeedEvent.seq)))
+        assert [ev.action for ev in events] == ["OPEN", "ADD", "REDUCE", "REVERSE", "CLOSE"]
+        assert "均价 148.6901" in events[0].summary
+        assert "2.4322" in events[1].summary
+        assert "参考价 149.8765" in events[-1].summary
+        for event in events:
+            assert not re.search(r"\.\d{5,}", event.summary)
+        assert json.loads(events[0].payload_json)["avg_price"] == str(price)
+
+        # Old summaries and queued notifications predate display rounding.
+        old = events[0]
+        old.summary = "0 -> 0.12345678 · 均价 148.6900722166666666666 · 全仓预估强平 0.00001234"
+        expected = "0 -> 0.1235 · 均价 148.6901 · 全仓预估强平 <0.0001"
+        assert feed_event_to_out(old, []).summary == expected
+        args = dict(
+            event_id=old.id, trader_name=old.trader_name, title=old.title, summary=old.summary,
+            primary_topic="position", has_risk=False, risk_reason=None,
+        )
+        telegram = format_telegram_message(**args, payload={"symbol": old.symbol, "qty_before": "0", "qty_after": "0.12345678"})
+        assert expected in telegram and "0.12345678" not in telegram
+        assert json.loads(format_webpush_payload(**args, trader_id=tid))["body"] == expected
 
 
 def test_equity_and_open_notional_use_margin_balance_once(session_factory: sessionmaker[Session]) -> None:

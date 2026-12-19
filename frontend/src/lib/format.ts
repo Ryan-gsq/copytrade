@@ -1,3 +1,6 @@
+const MAX_DECIMALS = 4;
+const MIN_DISPLAY_UNIT = 10 ** -MAX_DECIMALS;
+
 export function toNum(v: string | number | null | undefined): number {
   if (v === null || v === undefined || v === '') return 0;
   const n = typeof v === 'number' ? v : Number(v);
@@ -13,7 +16,7 @@ export function fmtUsd(v: string | number | null | undefined, opts: { signed?: b
     if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
     if (abs >= 10_000) return `${sign}$${(abs / 1_000).toFixed(1)}k`;
   }
-  const decimals = opts.decimals ?? (abs >= 1000 ? 0 : 2);
+  const decimals = Math.min(MAX_DECIMALS, opts.decimals ?? (abs >= 1000 ? 0 : 2));
   return `${sign}$${abs.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`;
 }
 
@@ -22,7 +25,7 @@ export function fmtUsdt(v: string | number | null | undefined, opts: { signed?: 
   const n = toNum(v);
   const abs = Math.abs(n);
   const sign = n < 0 ? '-' : opts.signed && n > 0 ? '+' : '';
-  const decimals = opts.decimals ?? (abs >= 1000 ? 2 : 2);
+  const decimals = Math.min(MAX_DECIMALS, opts.decimals ?? 2);
   return `${sign}${abs.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })} USDT`;
 }
 
@@ -30,24 +33,33 @@ export function fmtPct(v: string | number | null | undefined, opts: { signed?: b
   if (v === null || v === undefined || v === '') return '—';
   const n = toNum(v);
   const sign = n < 0 ? '-' : opts.signed && n > 0 ? '+' : '';
-  const d = opts.decimals ?? 1;
+  const d = Math.min(MAX_DECIMALS, opts.decimals ?? 1);
   return `${sign}${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}%`;
 }
 
+export function fmtDecimal(v: unknown, minimumFractionDigits = 0, useGrouping = false): string {
+  if ((typeof v !== 'number' && typeof v !== 'string') || v === '') return '—';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  if (n !== 0 && Math.abs(n) < MIN_DISPLAY_UNIT) {
+    return n < 0 ? `>-${MIN_DISPLAY_UNIT}` : `<${MIN_DISPLAY_UNIT}`;
+  }
+  return n.toLocaleString('en-US', { useGrouping, minimumFractionDigits, maximumFractionDigits: MAX_DECIMALS });
+}
+
 export function fmtQty(v: string | number | null | undefined): string {
-  if (v === null || v === undefined || v === '') return '—';
-  const n = toNum(v);
-  if (Math.abs(n) >= 1000) return n.toLocaleString('en-US', { maximumFractionDigits: 2 });
-  if (Math.abs(n) >= 1) return n.toLocaleString('en-US', { maximumFractionDigits: 4 });
-  return n.toLocaleString('en-US', { maximumFractionDigits: 6 });
+  return fmtDecimal(v, 0, true);
 }
 
 export function fmtPrice(v: string | number | null | undefined): string {
-  if (v === null || v === undefined || v === '') return '—';
-  const n = toNum(v);
-  if (n >= 1000) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  if (n >= 1) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
-  return n.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 6 });
+  return fmtDecimal(v, 2, true);
+}
+
+export function fmtChartAxis(v: number): string {
+  const abs = Math.abs(v);
+  if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(abs >= 10_000_000 ? 0 : 1)}M`;
+  if (abs >= 1_000) return `${(v / 1_000).toFixed(0)}k`;
+  return fmtDecimal(v);
 }
 
 export function fmtRelative(iso: string | null | undefined): string {

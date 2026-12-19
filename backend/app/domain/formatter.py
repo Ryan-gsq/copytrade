@@ -1,10 +1,30 @@
 from __future__ import annotations
 
 import json
-from decimal import Decimal
+import re
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any
 
-from .types import EventAction, d_str
+from .types import EventAction
+
+_LONG_DECIMAL = re.compile(r"(?<![a-zA-Z0-9_.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{5,}(?![\d.])")
+
+
+def format_event_numbers(text: str) -> str:
+    """Limit decimal tokens in generated and previously saved event text, leaving payloads intact."""
+    def rounded(match: re.Match[str]) -> str:
+        token = match.group()
+        value = Decimal(token.replace(",", ""))
+        if value.is_zero():
+            return "0"
+        if abs(value) < Decimal("0.0001"):
+            return ">-0.0001" if value < 0 else "<0.0001"
+        with localcontext() as ctx:
+            ctx.rounding = ROUND_HALF_UP
+            shown = format(value, ",.4f" if "," in token else ".4f")
+        return ("+" if token.startswith("+") else "") + shown.rstrip("0").rstrip(".")
+
+    return _LONG_DECIMAL.sub(rounded, text)
 
 
 def risk_summary(action: str, fields: dict[str, Any]) -> str:
@@ -34,9 +54,7 @@ def risk_summary(action: str, fields: dict[str, Any]) -> str:
         label = "按当前权益估算" if fields.get("entry_pct_estimated") else "累计开仓占比"
         parts.append(f"{label} {fields['entry_notional_pct']}%")
     if fields.get("liquidation_price") is not None:
-        price = Decimal(fields["liquidation_price"])
-        shown = d_str(price, 2 if price >= 1000 else 4 if price >= 1 else 8)
-        parts.append(f"全仓预估强平 {shown}（距 {fields['liquidation_distance_pct']}%）")
+        parts.append(f"全仓预估强平 {fields['liquidation_price']}（距 {fields['liquidation_distance_pct']}%）")
     elif fields.get("liquidation_reason"):
         parts.append(f"全仓预估强平 —（{fields['liquidation_reason']}）")
     if fields.get("account_pnl_pct") is not None:
@@ -58,7 +76,7 @@ def format_telegram_message(
 ) -> str:
     """Render concise, plain-text Warm Editorial style Telegram private message (no emojis)."""
     topic_label = {"position": "仓位变动", "funds": "资金划转", "risk": "风险提醒"}.get(primary_topic, "动态")
-    lines = [f"[{topic_label}] {trader_name} · {title}", summary]
+    lines = [summary]
     if payload.get("merge_count", 1) > 1:
         lines.append(f"窗口合并：{payload['merge_count']} 笔 · {payload.get('merge_window_seconds', 15)}s")
     if payload.get("account_equity") is not None:
@@ -78,9 +96,11 @@ def format_telegram_message(
         lines.append(f"当时浮盈亏：{payload['floating_pnl']} USDT")
     if has_risk and risk_reason:
         lines.append(f"风险提醒：{risk_reason}")
+    body = format_event_numbers("\n".join(lines))
+    message = f"[{topic_label}] {trader_name} · {title}\n{body}"
     if base_url:
-        lines.append(f"详情：{base_url.rstrip('/')}/events/{event_id}")
-    return "\n".join(lines)
+        message += f"\n详情：{base_url.rstrip('/')}/events/{event_id}"
+    return message
 
 
 def format_webpush_payload(
@@ -98,6 +118,7 @@ def format_webpush_payload(
     body = summary
     if has_risk and risk_reason and primary_topic != "risk":
         body = f"{summary} | {risk_reason}"
+    body = format_event_numbers(body)
     if len(body) > 220:
         body = body[:217] + "..."
     prefix = "风险 · " if has_risk else ""

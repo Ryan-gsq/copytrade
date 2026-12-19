@@ -1,12 +1,21 @@
 import { ExternalLink, Send, Smartphone, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import type { FeedEvent } from '../api/types';
-import { fmtUtc8, getTzLabel } from '../lib/format';
+import { fmtDecimal, fmtUtc8, getTzLabel } from '../lib/format';
 import { DeliveryStatusPill, MergeChip, TopicBadge } from './Badges';
 
 interface EvidenceDrawerProps {
   event: FeedEvent | null;
   onClose?: () => void;
+}
+
+function displayPayloadValue(_key: string, value: unknown) {
+  if (typeof value === 'string' && /^-?\d+\.\d{5,}$/.test(value)) return fmtDecimal(value);
+  if (typeof value === 'number' && !Number.isInteger(value)) {
+    const shown = fmtDecimal(value);
+    return Number.isFinite(Number(shown)) ? Number(shown) : shown;
+  }
+  return value;
 }
 
 export function EvidenceDrawer({ event, onClose }: EvidenceDrawerProps) {
@@ -80,7 +89,7 @@ export function EvidenceDrawer({ event, onClose }: EvidenceDrawerProps) {
         <div>
           <div className="text-[11px] uppercase tracking-wider text-[#A09D96] mb-1.5">结构化业务数据</div>
           <pre className="num text-[11px] leading-relaxed bg-[#121110] border border-[#252320] rounded-[8px] p-3 overflow-x-auto text-[#D6D2CA]">
-            {JSON.stringify(event.payload, null, 2)}
+            {JSON.stringify(event.payload, displayPayloadValue, 2)}
           </pre>
         </div>
 

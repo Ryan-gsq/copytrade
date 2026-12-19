@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import type { EChartsOption } from 'echarts';
 import type { AnalyticsData } from '../../api/types';
-import { toNum } from '../../lib/format';
+import { fmtDecimal, toNum } from '../../lib/format';
 import { EChartBox } from './EChartBox';
 
 export function MfeMaeChart({ groups }: { groups: AnalyticsData['mfe_mae']['groups'] }) {
@@ -31,7 +31,7 @@ export function MfeMaeChart({ groups }: { groups: AnalyticsData['mfe_mae']['grou
       xAxis: {
         type: 'value',
         splitLine: { lineStyle: { color: '#EBE6DF' } },
-        axisLabel: { color: '#8E8B82', fontSize: 10.5, fontFamily: 'JetBrains Mono, monospace', formatter: '{value}%' },
+        axisLabel: { color: '#8E8B82', fontSize: 10.5, fontFamily: 'JetBrains Mono, monospace', formatter: (v: number) => `${fmtDecimal(v)}%` },
       },
       yAxis: {
         type: 'category',
