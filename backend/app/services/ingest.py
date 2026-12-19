@@ -20,6 +20,7 @@ from ..domain.engine import (
     select_recipients,
     update_mfe_mae,
 )
+from ..domain.replay import replay_live_deltas
 from ..domain.types import (
     ZERO,
     EventAction,
@@ -44,6 +45,7 @@ from ..models import (
     TransferRecord,
 )
 from ..storage.dialect import insert_or_ignore
+from ..storage.progress import advance_sync_state, get_backfill_cursor, get_sync_state
 from .policies import (
     get_effective_risk_rules,
     load_quiet_hours,
@@ -117,7 +119,7 @@ def publish_event_in_tx(
         action=action,
         symbol=symbol,
         position_side=position_side,
-        title=title,
+        title=f"【推算】{title}" if payload and payload.get("is_estimated") else title,
         summary=summary,
         merge_count=merge_count,
         merge_window_seconds=merge_window_seconds,
@@ -312,7 +314,9 @@ def _emit_or_merge_delta(
     side_cn = "多" if delta.side == "LONG" else "空"
     if delta.action == EventAction.OPEN:
         title = f"{delta.symbol} {side_cn} · 开仓"
-        summary = f"0 -> {d_str(delta.qty_after)} · 均价 {d_str(delta.entry_price_after or delta.price)} · {d_str(delta.leverage)}x"
+        summary = f"0 -> {d_str(delta.qty_after)} · 均价 {d_str(delta.entry_price_after or delta.price)}"
+        if not delta.is_estimated:
+            summary += f" · {d_str(delta.leverage)}x"
     elif delta.action == EventAction.CLOSE:
         title = f"{delta.symbol} {side_cn} · 平仓"
         pnl_txt = d_str(delta.unrealized_pnl, 2) or "0"
@@ -362,8 +366,9 @@ def ingest_position_snapshot(
     emit_events: bool = True,
     evaluate_risk: bool | None = None,
     untrusted_symbols: set[str] | None = None,
+    replay_orders: list[dict[str, Any]] | None = None,
 ) -> list[PositionDelta]:
-    """Atomically diff a TRUSTED position snapshot, update MFE/MAE, archive closed positions, and emit events."""
+    """Reconcile positions, publish eligible changes and checkpoint the poll atomically."""
     normalized = normalize_positions(items)
     untrusted = {s.upper() for s in (untrusted_symbols or set())}
     all_estimated = bool(normalized) and all(p.is_estimated for p in normalized.values())
@@ -399,7 +404,33 @@ def ingest_position_snapshot(
                 opened_at_ms=row.opened_at_ms,
             )
 
-        deltas = diff_positions(prev_map, normalized, one_way_symbols=one_way_symbols)
+        # Commit the replay cursor with the positions and outbox, so a retry cannot re-emit a fill.
+        cursor = get_backfill_cursor(session, trader_id, "positions", "live") or {}
+        hidden = replay_orders is not None
+        switching = cursor.get("hidden", hidden) != hidden or any(
+            p.is_estimated != hidden for p in prev_map.values()
+        )
+        historical = historical or switching
+        progress: dict[str, Any] = {"hidden": hidden}
+        if replay_orders is not None:
+            last_id = cursor.get("order_id", 0)
+            # Existing installations have a poll timestamp but no order cursor until the first upgrade.
+            since = trader.sync_started_at_ms
+            if "order_id" not in cursor:
+                since = max(since, trader.last_position_poll_ms)
+            progress["order_id"] = max((o["id"] for o in replay_orders), default=last_id)
+            fills = [o for o in replay_orders if o["id"] > last_id and o["order_update_time_ms"] >= since]
+            changes = [] if historical else replay_live_deltas(prev_map, normalized, fills, untrusted)
+        else:
+            changes = [
+                (at_ms, d) for d in diff_positions(prev_map, normalized, one_way_symbols=one_way_symbols)
+                if d.symbol not in untrusted
+            ]
+        deltas = [delta for _, delta in changes]
+        do_risk = do_risk and not untrusted
+        progress["priced"] = do_risk
+        advance_sync_state(session, trader_id, "positions", "live", at_ms=at_ms, cursor=progress)
+        trader.last_position_poll_ms = at_ms
 
         # Archive closed/reversed lifecycles and delete removed active positions
         for key, prev_row in row_map.items():
@@ -456,13 +487,13 @@ def ingest_position_snapshot(
 
         # Upsert current positions with monotonic MFE/MAE
         delta_tags = {(d.symbol, d.side): d.behavior_tag for d in deltas if d.behavior_tag}
+        opened_keys = {(d.symbol, d.side) for d in deltas if d.action in (EventAction.OPEN, EventAction.REVERSE)}
         for key, pos in normalized.items():
             existing_row = row_map.get(key)
             if existing_row is not None:
                 # Detect same-side close + reopen between polls via verified newer opened_at_ms
-                reopened = (
-                    pos.opened_at_ms is not None
-                    and pos.opened_at_ms > existing_row.opened_at_ms + 60_000
+                reopened = key in opened_keys or (
+                    pos.opened_at_ms is not None and pos.opened_at_ms > existing_row.opened_at_ms + 60_000
                 )
                 if reopened:
                     existing_row.lifecycle_id = f"lc:{trader.portfolio_id}:{pos.symbol}:{pos.side.value}:{at_ms}:{uuid.uuid4().hex[:6]}"
@@ -567,10 +598,12 @@ def ingest_position_snapshot(
             trader.sync_status = "healthy"
 
         if not historical and emit_events:
-            for delta in deltas:
-                _emit_or_merge_delta(session, trader, delta, at_ms=at_ms, merge_window_seconds=merge_window_seconds)
+            for event_ms, delta in changes:
+                _emit_or_merge_delta(session, trader, delta, at_ms=event_ms, merge_window_seconds=merge_window_seconds)
+                # Another fill in this poll can immediately switch or close a pending window.
+                session.flush()
 
-        # Evaluate portfolio-level leverage & concentration & underwater hold risk rules (skip for untrusted/estimated snapshots)
+        # Hidden portfolios need a reconciled replay and fresh marks for risk evaluation.
         if do_risk:
             margin_bal = to_decimal(trader.margin_balance)
             total_notional = sum((p.notional_value for p in normalized.values()), ZERO)
@@ -580,6 +613,7 @@ def ingest_position_snapshot(
                     session,
                     trader=trader,
                     metric="nominal_leverage",
+                    estimated=hidden,
                     scope_key="portfolio",
                     value=lev,
                     at_ms=at_ms,
@@ -598,6 +632,7 @@ def ingest_position_snapshot(
                 session,
                 trader=trader,
                 metric="concentration_pct",
+                estimated=hidden,
                 scope_key="portfolio",
                 value=max_conc,
                 at_ms=at_ms,
@@ -616,6 +651,7 @@ def ingest_position_snapshot(
                     session,
                     trader=trader,
                     metric="underwater_hold_hours",
+                    estimated=hidden,
                     scope_key=f"pos:{sym}:{side}",
                     value=hold_hours,
                     at_ms=at_ms,
@@ -649,6 +685,15 @@ def ingest_transfers(
             return 0
         rules = get_effective_risk_rules(session, trader_id)
         uw_rule = rules.get("underwater_deposit_pct")
+        pos_state = get_sync_state(session, trader_id, "positions", "live")
+        cursor = get_backfill_cursor(session, trader_id, "positions", "live") or {}
+        fresh_replay = (
+            pos_state is not None
+            and not pos_state.failure_count
+            and cursor.get("hidden")
+            and cursor.get("priced")
+            and now_ms() - (pos_state.last_success_ms or 0) <= 60_000
+        )
 
         active_positions = list(session.scalars(select(ActivePosition).where(ActivePosition.trader_id == trader_id)).all())
         cur_in_pos = len(active_positions) > 0 if in_position_override is None else in_position_override
@@ -683,6 +728,7 @@ def ingest_transfers(
             fpnl: Decimal | None = cur_fpnl
             eq_before: Decimal | None = cur_margin if cur_margin > ZERO else None
             mins_since_close: int | None = None
+            estimated_pnl = False
 
             if is_hist:
                 overlapping_closed = session.scalar(
@@ -740,6 +786,10 @@ def ingest_transfers(
                             fpnl = None  # Let backfill_transfer_context compute historical price at event time
                         elif ov_active:
                             fpnl = sum((to_decimal(p.unrealized_pnl) for p in ov_active), ZERO)
+                            estimated_pnl = any(p.is_estimated for p in ov_active)
+                            if (estimated_pnl or not trader.position_show) and not fresh_replay:
+                                fpnl = None
+                                estimated_pnl = False
                         else:
                             fpnl = ZERO
                 prev_close = session.scalar(
@@ -755,13 +805,6 @@ def ingest_transfers(
                 if prev_close is not None:
                     mins_since_close = (fact.occurred_at_ms - prev_close) // 60_000
 
-            eff_uw_rule = uw_rule
-            if not is_hist and in_position_override is None and floating_pnl_override is None:
-                # Never fire confirmed RISK alerts from estimated (hidden-position) floating PnL
-                ov_active_at = [p for p in active_positions if p.opened_at_ms <= fact.occurred_at_ms]
-                if not trader.position_show or (ov_active_at and all(p.is_estimated for p in ov_active_at)):
-                    eff_uw_rule = None
-
             ev_eval = evaluate_transfer_context(
                 direction=fact.direction,
                 trans_type=fact.trans_type,
@@ -770,7 +813,7 @@ def ingest_transfers(
                 floating_pnl=fpnl,
                 in_position=in_pos,
                 minutes_since_last_close=mins_since_close,
-                underwater_deposit_rule=eff_uw_rule,
+                underwater_deposit_rule=uw_rule,
             )
 
             feed_event_id: str | None = None
@@ -778,8 +821,12 @@ def ingest_transfers(
                 feed_event_id = f"evt:tr:{trader.portfolio_id}:{fact.source_id}"
                 verb = "转入" if fact.direction == "DEPOSIT" else "转出"
                 ratio_txt = f"占划转前权益 {d_str(ev_eval.equity_ratio_pct, 1)}%" if ev_eval.equity_ratio_pct is not None else "已确认流水"
-                fpnl_txt = f" · 当时持仓浮盈亏 {d_str(fpnl, 2)} USDT" if fpnl is not None else ""
+                pnl_label = "推算持仓浮盈亏" if estimated_pnl else "当时持仓浮盈亏"
+                fpnl_txt = f" · {pnl_label} {d_str(fpnl, 2)} USDT" if fpnl is not None else ""
                 has_risk = Topic.RISK.value in ev_eval.matched_topics
+                reason = ev_eval.risk_reason
+                if reason and estimated_pnl:
+                    reason = f"【推算】{reason}"
                 publish_event_in_tx(
                     session,
                     trader=trader,
@@ -791,7 +838,7 @@ def ingest_transfers(
                     summary=f"{ratio_txt}{fpnl_txt}",
                     occurred_at_ms=fact.occurred_at_ms,
                     has_risk=has_risk,
-                    risk_reason=ev_eval.risk_reason,
+                    risk_reason=reason,
                     rule_version=ev_eval.rule_version,
                     payload={
                         "direction": fact.direction,
@@ -801,6 +848,7 @@ def ingest_transfers(
                         "equity_before": d_str(eq_before, 2),
                         "equity_ratio_pct": d_str(ev_eval.equity_ratio_pct, 1),
                         "floating_pnl": d_str(fpnl, 2),
+                        "floating_pnl_estimated": estimated_pnl,
                         "in_position": in_pos,
                         "context_tags": ev_eval.context_tags,
                     },
@@ -870,6 +918,7 @@ def _evaluate_metric_in_tx(
     value: Decimal,
     at_ms: int,
     historical: bool = False,
+    estimated: bool = False,
     evidence: dict[str, Any] | None = None,
 ) -> str | None:
     rules = get_effective_risk_rules(session, trader.id)
@@ -945,6 +994,7 @@ def _evaluate_metric_in_tx(
             rule_version=rule.version,
             payload={
                 "metric": rule.metric,
+                "is_estimated": estimated,
                 "value": val_txt,
                 "trigger": trig_txt,
                 "recover": rec_txt,

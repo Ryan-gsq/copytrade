@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
-from .types import ZERO, PositionSnapshotItem, to_decimal
+from .engine import ExistingPositionState, PositionDelta, diff_positions, normalize_positions
+from .types import ZERO, EventAction, NormalizedPosition, PositionSnapshotItem, to_decimal
 
 
 def _order_sort_key(o: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -13,6 +15,71 @@ def _order_sort_key(o: dict[str, Any]) -> tuple[int, int, int, int]:
     # On exact same-ms tie, process closing fills (realized_pnl != 0) before opening fills
     is_open_fill = 0 if to_decimal(o.get("realized_pnl")) != ZERO else 1
     return (ut, ot, is_open_fill, int(o.get("id") or 0))
+
+
+def _apply_fill(net: Decimal, avg: Decimal, change: Decimal, price: Decimal) -> tuple[Decimal, Decimal]:
+    """Signed quantity and moving entry price after a fill, including one-way reversals."""
+    after = net + change
+    if net == ZERO or net * after < ZERO:
+        avg = price
+    elif net * change > ZERO:
+        avg = (avg * abs(net) + price * abs(change)) / abs(after)
+    return after, avg
+
+
+def replay_live_deltas(
+    previous: dict[tuple[str, str], ExistingPositionState],
+    current: dict[tuple[str, str], NormalizedPosition],
+    fills: list[dict[str, Any]],
+    untrusted: set[str],
+) -> list[tuple[int, PositionDelta]]:
+    """Keep intrapoll round trips only when the final quantities match the full replay."""
+    positions: dict[tuple[str, str], ExistingPositionState | NormalizedPosition] = dict(previous)
+    changes: list[tuple[int, PositionDelta]] = []
+    for order in sorted(fills, key=_order_sort_key):
+        symbol = order["symbol"]
+        if symbol in untrusted:
+            continue
+        mode = order["position_side"]
+        one_way = mode == "BOTH"
+        before = {k: p for k, p in positions.items() if k[0] == symbol and (one_way or k[1] == mode)}
+        if len(before) > 1 or mode not in ("LONG", "SHORT", "BOTH") or order["side"] not in ("BUY", "SELL"):
+            untrusted.add(symbol)
+            continue
+        old = next(iter(before.values()), None)
+        net = old.quantity if old else ZERO
+        if old and old.side == "SHORT":
+            net = -net
+        price = to_decimal(order["avg_price"])
+        qty = to_decimal(order["executed_qty"])
+        change = qty if order["side"] == "BUY" else -qty
+        if price <= ZERO or qty <= ZERO or (net * change >= ZERO and to_decimal(order["realized_pnl"]) != ZERO):
+            untrusted.add(symbol)
+            continue
+        after, entry = _apply_fill(net, old.entry_price if old else ZERO, change, price)
+        side = "LONG" if after > ZERO else "SHORT"
+        if after != ZERO and not one_way and side != mode:
+            untrusted.add(symbol)
+            continue
+        reference = current.get((symbol, side)) or old
+        item = PositionSnapshotItem(
+            symbol, side, abs(after), entry, price,
+            leverage=reference.leverage if reference else Decimal("1"),
+            is_estimated=True,
+        )
+        updated = normalize_positions([item])
+        (delta,) = diff_positions(before, updated, one_way_symbols={symbol} if one_way else set())
+        if delta.action == EventAction.CLOSE:
+            delta = replace(delta, price=price, unrealized_pnl=to_decimal(order["realized_pnl"]))
+        changes.append((order["order_update_time_ms"], delta))
+        for key in before:
+            del positions[key]
+        positions.update(updated)
+
+    for key in positions.keys() | current.keys():
+        if key not in positions or key not in current or positions[key].quantity != current[key].quantity:
+            untrusted.add(key[0])
+    return [(ts, delta) for ts, delta in changes if delta.symbol not in untrusted]
 
 
 def replay_position_at_time(
@@ -46,11 +113,7 @@ def replay_position_at_time(
             seen = True
             o_side = str(o.get("side") or "BUY").upper()
             is_inc = (want_side == "LONG" and o_side == "BUY") or (want_side == "SHORT" and o_side == "SELL")
-            if is_inc:
-                avg = p if net == ZERO else (avg * net + p * q) / (net + q)
-                net += q
-            else:
-                net = max(ZERO, net - q)
+            net, avg = _apply_fill(net, avg, q if is_inc else -min(q, net), p)
         return (net, avg) if seen else None
 
     net_signed = ZERO
@@ -66,12 +129,7 @@ def replay_position_at_time(
             continue
         seen = True
         delta = q if str(o.get("side") or "BUY").upper() == "BUY" else -q
-        new_net = net_signed + delta
-        if net_signed == ZERO or (net_signed > ZERO > new_net) or (net_signed < ZERO < new_net):
-            avg = p
-        elif (net_signed > ZERO and delta > ZERO) or (net_signed < ZERO and delta < ZERO):
-            avg = (avg * abs(net_signed) + p * q) / abs(new_net)
-        net_signed = new_net
+        net_signed, avg = _apply_fill(net_signed, avg, delta, p)
     if not seen:
         return None
     if want_side == "LONG":
@@ -226,26 +284,20 @@ def reconstruct_hidden_positions(
                         replayed_any = True
                         o_side = str(o.get("side") or "BUY").upper()
                         is_increase = (side == "LONG" and o_side == "BUY") or (side == "SHORT" and o_side == "SELL")
-                        if is_increase:
-                            if net == ZERO:
-                                first_open = ut
-                                avg_entry = p
-                            else:
-                                avg_entry = (avg_entry * net + p * q) / (net + q)
-                            net += q
-                        else:
-                            net = max(ZERO, net - q)
-                            if net == ZERO:
-                                first_open = None
+                        if is_increase and net == ZERO:
+                            first_open = ut
+                        net, avg_entry = _apply_fill(net, avg_entry, q if is_increase else -min(q, net), p)
+                        if net == ZERO:
+                            first_open = None
                 elif pc is not None:
                     # Orders don't cover Partially Closed anchor: fall back strictly to maxOI - closedVol if > 0
+                    if untrusted_out is not None:
+                        untrusted_out.add(sym)
                     max_oi = to_decimal(pc.get("maxOpenInterest"))
                     closed_vol = to_decimal(pc.get("closedVolume"))
                     if max_oi - closed_vol > ZERO:
                         net = max_oi - closed_vol
                     else:
-                        if untrusted_out is not None:
-                            untrusted_out.add(sym)
                         continue
                 else:
                     continue
@@ -341,15 +393,9 @@ def reconstruct_hidden_positions(
                     first_has_pnl = to_decimal(o.get("realized_pnl")) != ZERO
                 replayed_any = True
                 delta = q if str(o.get("side") or "BUY").upper() == "BUY" else -q
-                new_net = net_signed + delta
-                if net_signed == ZERO:
+                new_net, avg_entry = _apply_fill(net_signed, avg_entry, delta, p)
+                if net_signed == ZERO or net_signed * new_net < ZERO:
                     first_open = ut
-                    avg_entry = p
-                elif (net_signed > ZERO and delta > ZERO) or (net_signed < ZERO and delta < ZERO):
-                    avg_entry = (avg_entry * abs(net_signed) + p * q) / abs(new_net)
-                elif (net_signed > ZERO and new_net < ZERO) or (net_signed < ZERO and new_net > ZERO):
-                    first_open = ut
-                    avg_entry = p
                 elif new_net == ZERO:
                     first_open = None
                 net_signed = new_net
@@ -358,12 +404,13 @@ def reconstruct_hidden_positions(
         if not used_replay:
             if pc is None:
                 continue
+            # A quantity inferred from peak exposure is useful for display only.
+            if untrusted_out is not None:
+                untrusted_out.add(sym)
             max_oi = to_decimal(pc.get("maxOpenInterest"))
             closed_vol = to_decimal(pc.get("closedVolume"))
             est_qty = max_oi - closed_vol
             if est_qty <= ZERO:
-                if untrusted_out is not None:
-                    untrusted_out.add(sym)
                 continue
             pc_side = "SHORT" if str(pc.get("side") or "").strip().upper() == "SHORT" else "LONG"
             net_signed = est_qty if pc_side == "LONG" else -est_qty

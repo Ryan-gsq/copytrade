@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -110,11 +111,11 @@ class PositionDelta:
     behavior_tag: str | None
     unrealized_pnl: Decimal
     is_estimated: bool
-    previous_state: ExistingPositionState | None = None
+    previous_state: ExistingPositionState | NormalizedPosition | None = None
 
 
 def diff_positions(
-    previous: dict[tuple[str, str], ExistingPositionState],
+    previous: Mapping[tuple[str, str], ExistingPositionState | NormalizedPosition],
     current: dict[tuple[str, str], NormalizedPosition],
     *,
     one_way_symbols: set[str] | None = None,

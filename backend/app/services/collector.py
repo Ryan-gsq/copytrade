@@ -325,6 +325,7 @@ class CollectorService:
     async def _sync_positions(self, trader_id: str, portfolio_id: str, *, pos_show: bool, historical: bool) -> bool:
         ts = now_ms()
         untrusted_syms: set[str] = set()
+        orders_dicts: list[dict[str, Any]] | None = None
         try:
             if pos_show:
                 async def _fetch_pos(p: ResolvedProxy) -> tuple[tuple[Any, set[str]], int]:
@@ -346,7 +347,6 @@ class CollectorService:
                         return True
                 with self._sf() as session, immediate_transaction(session):
                     reset_empty_streak(session, trader_id, "positions", "live")
-                emit = True
                 eval_risk = True
             else:
                 # Reconstruct open positions from position-history + chronological order-history replay
@@ -356,6 +356,12 @@ class CollectorService:
 
                 ph_rows, _, _ = await self._call_with_failover(trader_id, _fetch_ph)
                 with self._sf() as session:
+                    order_state = get_sync_state(session, trader_id, "orders", "live")
+                    if order_state is None or order_state.failure_count:
+                        raise SourceUnavailableError("等待成交记录同步成功后再推算隐藏持仓")
+                    active_symbols = set(session.scalars(
+                        select(ActivePosition.symbol).where(ActivePosition.trader_id == trader_id)
+                    ))
                     ord_rows = list(
                         session.scalars(
                             select(OrderRecord)
@@ -369,7 +375,7 @@ class CollectorService:
                         if (ord_rows and (len(ord_rows) >= 200 or not orders_complete))
                         else None
                     )
-                    orders_dicts: list[dict[str, Any]] = [
+                    orders_dicts = [
                         {
                             "id": o.id,
                             "symbol": o.symbol,
@@ -407,7 +413,8 @@ class CollectorService:
                             last_lev_sym[c.symbol] = lv
                 # Refresh mark prices via REST if WS is not actively streaming
                 syms_needed = list(
-                    {str(r.get("symbol") or "").upper() for r in ph_rows if str(r.get("status") or "").lower() == "partially closed"}
+                    active_symbols
+                    | {str(r.get("symbol") or "").upper() for r in ph_rows if str(r.get("status") or "").lower() == "partially closed"}
                     | {str(o["symbol"]).upper() for o in orders_dicts[-200:]}
                 )
                 await self._market.ensure_fresh(syms_needed, self._binance, max_age_ms=2000)
@@ -423,9 +430,9 @@ class CollectorService:
                     oldest_order_ms=oldest_ord,
                     untrusted_out=untrusted_syms,
                 )
-                # Per DESIGN.md: estimated positions shown in detail view only; do not fire confirmed position/risk alerts
-                emit = False
-                eval_risk = False
+                eval_risk = orders_complete and all(
+                    (self._market.get_fresh(item.symbol) or ZERO) > ZERO for item in items
+                )
 
             with self._sf() as session:
                 ingest_position_snapshot(
@@ -436,15 +443,10 @@ class CollectorService:
                     at_ms=ts,
                     historical=historical,
                     merge_window_seconds=self._settings.merge_window_seconds,
-                    emit_events=emit,
+                    replay_orders=orders_dicts,
                     evaluate_risk=eval_risk,
                     untrusted_symbols=untrusted_syms,
                 )
-                with immediate_transaction(session):
-                    t = session.get(Trader, trader_id)
-                    if t is not None:
-                        t.last_position_poll_ms = ts
-                    advance_sync_state(session, trader_id, "positions", "live", at_ms=ts)
             return True
         except Exception as exc:
             with self._sf() as session, immediate_transaction(session):
@@ -525,8 +527,10 @@ class CollectorService:
                 sym = str(r.get("symbol") or "").strip().upper()
                 if not sym:
                     continue
-                side = str(r.get("side") or "BUY").strip().upper()
+                side = str(r.get("side") or "").strip().upper()
                 pos_side = str(r.get("positionSide") or "BOTH").strip().upper()
+                if side not in ("BUY", "SELL") or pos_side not in ("LONG", "SHORT", "BOTH"):
+                    raise SourceUnavailableError("成交方向无效，等待下一轮同步")
                 otype = str(r.get("type") or "LIMIT").strip().upper()
                 qty = to_decimal(r.get("executedQty"))
                 price = to_decimal(r.get("avgPrice"))

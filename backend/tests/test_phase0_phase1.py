@@ -446,6 +446,102 @@ class _StubExchange:
         return {}
 
 
+@pytest.mark.asyncio
+async def test_hidden_trader_live_replay_and_notifications(
+    session_factory: sessionmaker[Session], tmp_settings: Settings
+) -> None:
+    orders: list[dict[str, Any]] = []
+    start = now_ms() - 8000
+
+    class Exchange(_StubExchange):
+        async def get_order_history(self, portfolio_id: str, **kwargs: Any) -> tuple[list[dict[str, Any]], str | None, int, int]:
+            return list(reversed(orders)), None, len(orders), 1
+
+        async def get_mark_prices(self, symbols: list[str], **kwargs: Any) -> dict[str, Decimal]:
+            return {"BTCUSDT": Decimal("55000")}
+
+    with session_factory() as session, immediate_transaction(session):
+        trader = _add_trader(session, pos_show=False)
+        tid, pid = trader.id, trader.portfolio_id
+        for channel in ("telegram", "webpush"):
+            session.add(NotificationTarget(
+                id=channel, channel=channel, label=channel, destination="test",
+                default_position=True, default_funds=True, default_risk=True, created_at_ms=start,
+            ))
+
+    async def poll(*fills: tuple[str, str], historical: bool = False) -> None:
+        for side, qty in fills:
+            orders.append({
+                "symbol": "BTCUSDT", "side": side, "positionSide": "BOTH",
+                "executedQty": qty, "avgPrice": "60000", "orderUpdateTime": start + len(orders) * 500,
+            })
+        collector = CollectorService(session_factory, tmp_settings, Exchange(), MarkPriceCache())
+        await collector._sync_orders(tid, pid)
+        assert await collector._sync_positions(tid, pid, pos_show=False, historical=historical)
+
+    await poll(("BUY", "0.1"), historical=True)
+    await poll(("SELL", "0.1"), ("BUY", "1"))
+    with session_factory() as session:
+        events = list(session.scalars(select(FeedEvent).order_by(FeedEvent.seq)))
+        assert [e.action for e in events] == ["CLOSE", "OPEN", "RISK_BREACH"]
+        assert all("推算" in e.title and json.loads(e.payload_json)["is_estimated"] for e in events)
+        ingest_transfers(session, trader_id=tid, facts=[
+            TransferFact("deposit", start + 1100, "DEPOSIT", "LEAD_DEPOSIT", "USDT", Decimal("2000")),
+            TransferFact("withdraw", start + 1200, "WITHDRAW", "LEAD_WITHDRAW", "USDT", Decimal("100")),
+        ])
+    await poll(("BUY", "1"), ("BUY", "1"), ("SELL", "1"), ("SELL", "3"))
+    await poll(("BUY", "1"))
+    await poll()
+    with session_factory() as session:
+        events = list(session.scalars(select(FeedEvent).order_by(FeedEvent.seq)))
+        assert [e.action for e in events] == [
+            "CLOSE", "OPEN", "RISK_BREACH", "DEPOSIT", "WITHDRAW", "ADD", "REDUCE", "REVERSE", "CLOSE",
+        ]
+        assert events[3].has_risk and "推算" in str(events[3].risk_reason)
+        assert not events[4].has_risk
+        assert events[5].merge_count == 2
+        assert all("推算" in e.title for e in events if e.primary_topic == "position")
+        assert session.scalar(select(func.count(OutboxTask.id))) == 2 * len(events)
+
+
+def test_hidden_replay_guards_and_hedge_mode(session_factory: sessionmaker[Session]) -> None:
+    with session_factory() as session, immediate_transaction(session):
+        tid = _add_trader(session, pos_show=False).id
+    ts = now_ms() - 5000
+    fills: list[dict[str, Any]] = []
+
+    def snapshot(*sides: str, historical: bool = False, priced: bool = False) -> None:
+        with session_factory() as session:
+            ingest_position_snapshot(
+                session, trader_id=tid, one_way_symbols=set(), at_ms=ts + len(fills) * 100,
+                items=[
+                    PositionSnapshotItem("BTCUSDT", side, Decimal("1"), Decimal("60000"), Decimal("55000"),
+                                         is_estimated=True, opened_at_ms=ts)
+                    for side in sides
+                ],
+                historical=historical, replay_orders=fills, evaluate_risk=priced,
+            )
+
+    snapshot(historical=True)
+    for i, (side, mode) in enumerate([("BUY", "LONG"), ("SELL", "SHORT"), ("SELL", "LONG")], 1):
+        fills.append({
+            "id": i, "symbol": "BTCUSDT", "side": side, "position_side": mode, "executed_qty": "1",
+            "avg_price": "60000", "realized_pnl": "0", "order_update_time_ms": ts + 100 * i,
+        })
+    snapshot("SHORT")
+    # Missing quotes suppress price-dependent rules. Missing positions alone cannot prove a close.
+    snapshot(priced=True)
+    with session_factory() as session:
+        events = session.scalars(select(FeedEvent).order_by(FeedEvent.seq)).all()
+        assert [(e.action, e.position_side) for e in events] == [
+            ("OPEN", "LONG"), ("OPEN", "SHORT"), ("CLOSE", "LONG")
+        ]
+        assert session.scalar(select(ActivePosition.position_side)) == "SHORT"
+        # A public snapshot after the mode switch establishes a new baseline.
+        ingest_position_snapshot(session, trader_id=tid, items=[], one_way_symbols=set(), at_ms=ts + 1000)
+        assert session.scalar(select(func.count(FeedEvent.seq))) == 3
+
+
 def test_sync_state_projection_cas_zero_feed_events_and_cascade_delete(
     session_factory: sessionmaker[Session], tmp_settings: Settings
 ) -> None:
