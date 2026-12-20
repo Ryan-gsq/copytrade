@@ -31,6 +31,7 @@ from ..domain.position_risk import (
 )
 from ..domain.replay import replay_live_deltas
 from ..domain.types import (
+    HUNDRED,
     ZERO,
     EventAction,
     PositionSnapshotItem,
@@ -672,6 +673,27 @@ def ingest_position_snapshot(
         # Hidden portfolios need a reconciled replay and fresh marks for risk evaluation.
         if do_risk:
             total_notional = sum((p.notional_value for p in normalized.values()), ZERO)
+            total_upnl = sum((p.unrealized_pnl for p in normalized.values()), ZERO)
+            open_loss_pct = max((-total_upnl / equity * HUNDRED) if equity > ZERO else ZERO, ZERO)
+            _evaluate_metric_in_tx(
+                session,
+                trader=trader,
+                metric="open_position_loss_pct",
+                estimated=hidden,
+                scope_key="portfolio",
+                value=open_loss_pct,
+                at_ms=at_ms,
+                historical=historical,
+                context={
+                    "floating_pnl": d_str(total_upnl, 2) or "0",
+                    "account_equity": d_str(equity, 2) or "0",
+                },
+                evidence={
+                    "floating_pnl": d_str(total_upnl, 2),
+                    "account_equity": d_str(equity, 2),
+                    "position_count": len(normalized),
+                },
+            )
             if equity > ZERO:
                 lev = total_notional / equity
                 _evaluate_metric_in_tx(
@@ -991,6 +1013,7 @@ def _evaluate_metric_in_tx(
     at_ms: int,
     historical: bool = False,
     estimated: bool = False,
+    context: dict[str, Any] | None = None,
     evidence: dict[str, Any] | None = None,
 ) -> str | None:
     rules = get_effective_risk_rules(session, trader.id)
@@ -1049,6 +1072,12 @@ def _evaluate_metric_in_tx(
             if rule.metric == "underwater_hold_hours"
             else f"（恢复线 {rec_txt}{rule.unit}）"
         )
+        context_tail = ""
+        if rule.metric == "open_position_loss_pct" and context:
+            context_tail = (
+                f" · 当前持仓合计浮盈亏 {context.get('floating_pnl', '0')} USDT"
+                f" · 账户权益 {context.get('account_equity', '0')} USDT"
+            )
         publish_event_in_tx(
             session,
             trader=trader,
@@ -1059,10 +1088,10 @@ def _evaluate_metric_in_tx(
             symbol=ev_symbol,
             position_side=ev_side,
             title=f"{rule.name}{scope_prefix} {val_txt}{rule.unit}",
-            summary=f"当前 {val_txt}{rule.unit}，已越过触发线 {trig_txt}{rule.unit}{summary_tail}",
+            summary=f"当前持仓浮亏占账户 {val_txt}{rule.unit}，已越过触发线 {trig_txt}{rule.unit}{summary_tail}{context_tail}",
             occurred_at_ms=at_ms,
             has_risk=True,
-            risk_reason=f"{rule.name}{scope_prefix} {val_txt}{rule.unit} ≥ {trig_txt}{rule.unit} · 规则 v{rule.version}",
+            risk_reason=f"{rule.name}{scope_prefix} {val_txt}{rule.unit} ≥ {trig_txt}{rule.unit}{context_tail} · 规则 v{rule.version}",
             rule_version=rule.version,
             payload={
                 "metric": rule.metric,
@@ -1072,6 +1101,7 @@ def _evaluate_metric_in_tx(
                 "recover": rec_txt,
                 "unit": rule.unit,
                 "scope_key": scope_key,
+                **(context or {}),
             },
             evidence=evidence or {},
         )

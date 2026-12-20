@@ -354,7 +354,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
     empty_eng = create_db_engine(Settings(database_path=str(tmp_path / "empty.sqlite3"), secret_key="k"))
     try:
         r = adopt_and_upgrade(empty_eng)
-        assert r.current_revision == "0005_position_risk"
+        assert r.current_revision == "0006_open_position_loss_rule"
         assert r.table_count == 27
         ok, fk = run_sqlite_integrity_check(empty_eng)
         assert ok and fk == 0
@@ -363,7 +363,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
             assert diffs == [], f"Unexpected Alembic diffs: {diffs}"
         # Idempotent double upgrade
         r2 = adopt_and_upgrade(empty_eng)
-        assert r2.stamped_revision is None and r2.current_revision == "0005_position_risk"
+        assert r2.stamped_revision is None and r2.current_revision == "0006_open_position_loss_rule"
     finally:
         empty_eng.dispose()
 
@@ -379,7 +379,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
                 conn.commit()
             rep = adopt_and_upgrade(b_eng)
             assert rep.stamped_revision == baseline
-            assert rep.current_revision == "0005_position_risk"
+            assert rep.current_revision == "0006_open_position_loss_rule"
         finally:
             b_eng.dispose()
 
@@ -514,7 +514,7 @@ async def test_hidden_trader_live_replay_and_notifications(
     await poll(("SELL", "0.1"), ("BUY", "1"))
     with session_factory() as session:
         events = list(session.scalars(select(FeedEvent).order_by(FeedEvent.seq)))
-        assert [e.action for e in events] == ["CLOSE", "OPEN", "RISK_BREACH"]
+        assert [e.action for e in events] == ["CLOSE", "OPEN", "RISK_BREACH", "RISK_BREACH"]
         assert all("推算" in e.title and json.loads(e.payload_json)["is_estimated"] for e in events)
         ingest_transfers(session, trader_id=tid, facts=[
             TransferFact("deposit", start + 1100, "DEPOSIT", "LEAD_DEPOSIT", "USDT", Decimal("2000")),
@@ -526,11 +526,11 @@ async def test_hidden_trader_live_replay_and_notifications(
     with session_factory() as session:
         events = list(session.scalars(select(FeedEvent).order_by(FeedEvent.seq)))
         assert [e.action for e in events] == [
-            "CLOSE", "OPEN", "RISK_BREACH", "DEPOSIT", "WITHDRAW", "ADD", "REDUCE", "REVERSE", "CLOSE",
+            "CLOSE", "OPEN", "RISK_BREACH", "RISK_BREACH", "DEPOSIT", "WITHDRAW", "ADD", "REDUCE", "REVERSE", "CLOSE",
         ]
-        assert events[3].has_risk and "推算" in str(events[3].risk_reason)
-        assert not events[4].has_risk
-        assert events[5].merge_count == 2
+        assert events[4].has_risk and "推算" in str(events[4].risk_reason)
+        assert not events[5].has_risk
+        assert events[6].merge_count == 2
         assert all("推算" in e.title for e in events if e.primary_topic == "position")
         assert session.scalar(select(func.count(OutboxTask.id))) == 2 * len(events)
 

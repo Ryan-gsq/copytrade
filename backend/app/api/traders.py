@@ -428,7 +428,7 @@ def override_trader_rule(
         ov = session.scalar(select(RiskRule).where(RiskRule.trader_id == trader_id, RiskRule.metric == metric))
         next_trig = to_decimal(body.trigger_value) if body.trigger_value is not None else to_decimal(ov.trigger_value if ov else base.trigger_value)
         next_rec = to_decimal(body.recover_value) if body.recover_value is not None else to_decimal(ov.recover_value if ov else base.recover_value)
-        if metric in {"nominal_leverage", "concentration_pct", "drawdown_pct"}:
+        if metric in {"nominal_leverage", "concentration_pct", "open_position_loss_pct"}:
             if base.comparator == "gte" and next_rec > next_trig:
                 raise HTTPException(status_code=400, detail="恢复线不能高于触发线")
             if base.comparator == "lte" and next_rec < next_trig:

@@ -390,7 +390,7 @@ def update_global_rule(
     with immediate_transaction(session):
         next_trig = to_decimal(body.trigger_value) if body.trigger_value is not None else to_decimal(rule.trigger_value)
         next_rec = to_decimal(body.recover_value) if body.recover_value is not None else to_decimal(rule.recover_value)
-        if rule.metric in {"nominal_leverage", "concentration_pct", "drawdown_pct"}:
+        if rule.metric in {"nominal_leverage", "concentration_pct", "open_position_loss_pct"}:
             if rule.comparator == "gte" and next_rec > next_trig:
                 raise HTTPException(status_code=400, detail="恢复线不能高于触发线")
             if rule.comparator == "lte" and next_rec < next_trig:

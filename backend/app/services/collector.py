@@ -66,7 +66,6 @@ from ..storage.projections import (
     start_projection_run,
 )
 from .ingest import (
-    evaluate_risk_metric,
     ingest_copyist_snapshot,
     ingest_position_snapshot,
     ingest_transfers,
@@ -883,7 +882,7 @@ class CollectorService:
                 except ValueError:
                     pass
             if not pnl_chart:
-                # Never overwrite existing daily series or recover drawdown_pct risk state when chart_pnl is missing
+                # Never overwrite existing daily series when chart_pnl is missing
                 return
             head = get_projection_head(session, trader_id, "daily_equity")
             input_rev = head.input_revision if head is not None else 0
@@ -937,20 +936,6 @@ class CollectorService:
                 quality={"first_date": series[0].date_utc, "last_date": series[-1].date_utc},
             )
             prune_old_runs(session, trader_id, "daily_equity", keep=2)
-            latest_dd = abs(series[-1].drawdown_from_peak_pct)
-            is_hist = not t.initial_sync_done
-        if emit_risk:
-            # Evaluate TWR drawdown_pct hysteresis rule outside the rebuild transaction
-            with self._sf() as session:
-                evaluate_risk_metric(
-                    session,
-                    trader_id=trader_id,
-                    metric="drawdown_pct",
-                    value=latest_dd,
-                    at_ms=now_ms(),
-                    scope_key="portfolio",
-                    historical=is_hist,
-                )
 
     async def backfill_mfe_mae(self, trader_id: str, *, closed_limit: int = 20) -> int:
         """Backfill MFE/MAE using Binance Futures OHLCV klines (high/low vs avg_cost)."""

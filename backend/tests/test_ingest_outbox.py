@@ -20,6 +20,7 @@ from app.models import (
     MaintenanceSchedule,
     NotificationTarget,
     OutboxTask,
+    RiskHistory,
     Trader,
     TransferRecord,
 )
@@ -154,6 +155,35 @@ def test_equity_and_open_notional_use_margin_balance_once(session_factory: sessi
         assert live[0].liquidation_price == payload["liquidation_price"]
         assert live[0].account_pnl_pct == "18.18"
         assert live[0].liquidation_distance_pct != payload["liquidation_distance_pct"]
+
+
+def test_open_position_loss_alert_uses_current_unrealized_pnl(session_factory: sessionmaker[Session]) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    with session_factory() as s:
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            one_way_symbols=set(),
+            at_ms=12_000,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal(1), Decimal(50000), Decimal(39000))],
+        )
+        breach = s.scalar(select(FeedEvent).where(FeedEvent.action == "RISK_BREACH"))
+        assert breach is not None
+        assert "当前持仓浮亏占账户 110%" in breach.summary
+        assert "当前持仓合计浮盈亏 -11000 USDT" in breach.summary
+        assert "当前持仓浮亏超限" in breach.risk_reason
+        assert json.loads(breach.payload_json)["metric"] == "open_position_loss_pct"
+
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            one_way_symbols=set(),
+            at_ms=13_000,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal(1), Decimal(50000), Decimal(49500))],
+        )
+        history = list(s.scalars(select(RiskHistory).order_by(RiskHistory.id)).all())
+        assert history[-1].metric == "open_position_loss_pct"
+        assert history[-1].transition == "RECOVERED"
 
 
 def test_historical_entry_uses_explicit_fallback(session_factory: sessionmaker[Session]) -> None:
