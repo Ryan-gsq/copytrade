@@ -50,11 +50,30 @@ def test_login_30_day_token_and_logout(client: TestClient) -> None:
 
 
 def test_change_password(authed_client: TestClient) -> None:
+    # Create a second independent session representing another device
+    other_login = authed_client.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "test-strong-password-123"},
+    )
+    assert other_login.status_code == 200
+    other_token = other_login.json()["access_token"]
+
+    # Log in again so authed_client holds a distinct current session cookie
+    cur_login = authed_client.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "test-strong-password-123"},
+    )
+    assert cur_login.status_code == 200
+
     resp = authed_client.post(
         "/api/auth/change-password",
         json={"current_password": "test-strong-password-123", "new_password": "new-secure-password-456"},
     )
     assert resp.status_code == 200
+    # Current session remains active while other device's session is revoked immediately
+    assert authed_client.get("/api/auth/me").status_code == 200
+    assert authed_client.get("/api/auth/me", headers={"Authorization": f"Bearer {other_token}"}).status_code == 401
+
     authed_client.cookies.clear()
     assert authed_client.post("/api/auth/login", json={"username": "admin", "password": "test-strong-password-123"}).status_code == 401
     assert authed_client.post("/api/auth/login", json={"username": "admin", "password": "new-secure-password-456"}).status_code == 200

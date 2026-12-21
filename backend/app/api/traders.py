@@ -4,21 +4,32 @@ import json
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
+from ..config import Settings
 from ..db import immediate_transaction, now_ms
-from ..domain.types import to_decimal
 from ..models import (
+    ActivePosition,
     AdminSession,
     ClosedPosition,
+    CopyistLifecycle,
+    DailyEquityCashflow,
+    FeedEvent,
     OrderRecord,
+    OutboxTask,
+    PendingMergeWindow,
+    ProjectionHead,
+    ProjectionRun,
     ProxyNode,
     RiskHistory,
     RiskRule,
     RiskState,
     SubscriptionOverride,
+    SyncState,
     Trader,
+    TransferContextProjection,
+    TransferRecord,
 )
 from ..ports.exchange import ExchangeAdapter
 from ..queries.analytics import get_trader_analytics, get_trader_equity_cashflow
@@ -40,6 +51,7 @@ from ..schemas import (
     TraderSummaryOut,
     TransfersPageOut,
 )
+from ..services.policies import parse_rule_thresholds
 from ..services.presenter import (
     build_trader_matrix,
     closed_position_to_out,
@@ -49,7 +61,8 @@ from ..services.presenter import (
     rule_to_out,
     trader_to_summary,
 )
-from .deps import get_binance, get_db, require_admin
+from ..services.proxy import build_proxy_url
+from .deps import get_app_settings, get_binance, get_db, require_admin
 
 router = APIRouter(prefix="/api/traders", tags=["traders"])
 
@@ -75,6 +88,7 @@ async def follow_trader(
     body: FollowTraderRequest,
     _admin: AdminSession = Depends(require_admin),
     session: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
     binance: ExchangeAdapter = Depends(get_binance),
 ) -> TraderSummaryOut:
     parsed = binance.parse_portfolio(body.portfolio_id)
@@ -87,7 +101,8 @@ async def follow_trader(
     if existing is not None:
         return trader_to_summary(session, existing)
 
-    if session.get(ProxyNode, body.primary_proxy_id) is None:
+    primary_node = session.get(ProxyNode, body.primary_proxy_id)
+    if primary_node is None:
         raise HTTPException(status_code=400, detail="指定的主代理不存在")
 
     nickname = f"组合 {pid[-6:]}"
@@ -95,7 +110,8 @@ async def follow_trader(
     portfolio_type = "PUBLIC"
     position_show = True
     try:
-        detail, _ = await binance.get_detail(pid)
+        proxy_url = build_proxy_url(primary_node, settings.resolved_secret_key())
+        detail, _ = await binance.get_detail(pid, proxy_url=proxy_url)
         nickname = str(detail.get("nickname") or nickname)
         avatar_url = detail.get("avatarUrl")
         portfolio_type = str(detail.get("portfolioType") or "PUBLIC")
@@ -187,9 +203,40 @@ def unfollow_trader(
     _admin: AdminSession = Depends(require_admin),
     session: Session = Depends(get_db),
 ) -> dict[str, bool]:
-    t = _get_trader_or_404(session, trader_id)
     with immediate_transaction(session):
-        session.delete(t)
+        _get_trader_or_404(session, trader_id)
+        event_ids = select(FeedEvent.id).where(FeedEvent.trader_id == trader_id)
+        run_ids = select(ProjectionRun.id).where(ProjectionRun.trader_id == trader_id)
+        transfer_ids = select(TransferRecord.id).where(TransferRecord.trader_id == trader_id)
+
+        session.execute(delete(OutboxTask).where(OutboxTask.event_id.in_(event_ids)))
+        session.execute(
+            delete(TransferContextProjection).where(
+                or_(
+                    TransferContextProjection.run_id.in_(run_ids),
+                    TransferContextProjection.transfer_id.in_(transfer_ids),
+                )
+            )
+        )
+        session.execute(delete(ProjectionHead).where(ProjectionHead.trader_id == trader_id))
+        session.execute(delete(ProjectionRun).where(ProjectionRun.trader_id == trader_id))
+        for model in (
+            ActivePosition,
+            ClosedPosition,
+            OrderRecord,
+            TransferRecord,
+            DailyEquityCashflow,
+            CopyistLifecycle,
+            PendingMergeWindow,
+            RiskRule,
+            RiskState,
+            RiskHistory,
+            FeedEvent,
+            SubscriptionOverride,
+            SyncState,
+        ):
+            session.execute(delete(model).where(model.trader_id == trader_id))
+        session.execute(delete(Trader).where(Trader.id == trader_id))
     return {"ok": True}
 
 
@@ -426,13 +473,17 @@ def override_trader_rule(
     ts = now_ms()
     with immediate_transaction(session):
         ov = session.scalar(select(RiskRule).where(RiskRule.trader_id == trader_id, RiskRule.metric == metric))
-        next_trig = to_decimal(body.trigger_value) if body.trigger_value is not None else to_decimal(ov.trigger_value if ov else base.trigger_value)
-        next_rec = to_decimal(body.recover_value) if body.recover_value is not None else to_decimal(ov.recover_value if ov else base.recover_value)
-        if metric in {"nominal_leverage", "concentration_pct", "open_position_loss_pct"}:
-            if base.comparator == "gte" and next_rec > next_trig:
-                raise HTTPException(status_code=400, detail="恢复线不能高于触发线")
-            if base.comparator == "lte" and next_rec < next_trig:
-                raise HTTPException(status_code=400, detail="恢复线不能低于触发线")
+        try:
+            next_trig, next_rec = parse_rule_thresholds(
+                metric=metric,
+                comparator=base.comparator,
+                current_trigger=ov.trigger_value if ov else base.trigger_value,
+                current_recover=ov.recover_value if ov else base.recover_value,
+                trigger_value=body.trigger_value,
+                recover_value=body.recover_value,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if ov is None:
             ov = RiskRule(
                 id=f"rule:{uuid.uuid4().hex[:10]}",

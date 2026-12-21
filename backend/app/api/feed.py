@@ -12,11 +12,17 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..db import now_ms
-from ..domain.analytics import TransferSummaryRow, compute_in_position_deposit_stats
-from ..domain.types import d_str, ms_to_iso, to_decimal
-from ..models import AdminSession, FeedEvent, OutboxTask, Trader, TransferRecord
+from ..domain.analytics import compute_in_position_deposit_stats
+from ..domain.types import d_str, ms_to_iso
+from ..models import AdminSession, FeedEvent, OutboxTask, Trader
 from ..schemas import EventLandingOut, FeedEventOut, FeedPageOut
-from ..services.presenter import feed_event_to_out, portfolio_positions, trader_to_summary
+from ..services.presenter import (
+    feed_event_to_out,
+    load_transfer_summary_rows,
+    portfolio_positions,
+    trader_to_summary,
+)
+from ..services.proxy import candidate_proxies_global
 from .deps import get_db, require_admin, require_admin_short
 
 router = APIRouter(tags=["feed"])
@@ -66,6 +72,40 @@ def _is_session_active(sf: Any, session_id: str) -> bool:
             return row is not None and row.revoked_at_ms is None and row.expires_at_ms > ts
     except Exception:
         return False
+
+
+def _latest_feed_seq(sf: Any) -> int:
+    with sf() as session:
+        return int(session.scalar(select(func.max(FeedEvent.seq))) or 0)
+
+
+def _fetch_feed_batch(sf: Any, cursor: int) -> list[tuple[int, str]]:
+    with sf() as session:
+        new_events = list(
+            session.scalars(
+                select(FeedEvent)
+                .where(FeedEvent.seq > cursor)
+                .order_by(FeedEvent.seq.asc())
+                .limit(50)
+            ).all()
+        )
+        if not new_events:
+            return []
+        return [(dto.seq, dto.model_dump_json()) for dto in _attach_deliveries(session, new_events)]
+
+
+def _global_proxy_urls(sf: Any, secret_key: str) -> list[str | None]:
+    with sf() as session:
+        return [p.url for p in candidate_proxies_global(session, secret_key)]
+
+
+def _live_portfolio_payload(sf: Any, trader_id: str, prices: dict[str, str]) -> tuple[str | None, list[dict[str, Any]]] | None:
+    with sf() as session:
+        trader = session.get(Trader, trader_id)
+        if trader is None or trader.paused:
+            return None
+        equity, positions = portfolio_positions(session, trader, prices)
+        return d_str(equity, 2), [p.model_dump() for p in positions]
 
 
 def _attach_deliveries(session: Session, events: list[FeedEvent]) -> list[FeedEventOut]:
@@ -140,8 +180,7 @@ async def stream_events(
         if cursor is None and last_id_hdr and last_id_hdr.isdigit():
             cursor = int(last_id_hdr)
         if cursor is None:
-            with sf() as session:
-                cursor = int(session.scalar(select(func.max(FeedEvent.seq))) or 0)
+            cursor = await asyncio.to_thread(_latest_feed_seq, sf)
     except Exception:
         _release_sse_slot(counts, admin_id)
         raise
@@ -158,24 +197,14 @@ async def stream_events(
                     break
                 if time.monotonic() - last_auth_check >= SSE_SESSION_RECHECK_SECONDS:
                     last_auth_check = time.monotonic()
-                    if not _is_session_active(sf, admin_id):
+                    if not await asyncio.to_thread(_is_session_active, sf, admin_id):
                         yield 'event: unauthorized\ndata: {"reason":"session_revoked"}\n\n'
                         break
                 try:
-                    with sf() as session:
-                        new_events = list(
-                            session.scalars(
-                                select(FeedEvent)
-                                .where(FeedEvent.seq > cursor)
-                                .order_by(FeedEvent.seq.asc())
-                                .limit(50)
-                            ).all()
-                        )
-                        if new_events:
-                            dtos = _attach_deliveries(session, new_events)
-                            for dto in dtos:
-                                cursor = dto.seq
-                                yield f"id: {dto.seq}\nevent: feed\ndata: {dto.model_dump_json()}\n\n"
+                    batch = await asyncio.to_thread(_fetch_feed_batch, sf, cursor)
+                    for seq, body_json in batch:
+                        cursor = seq
+                        yield f"id: {seq}\nevent: feed\ndata: {body_json}\n\n"
                 except Exception:
                     pass
                 ticks += 1
@@ -210,6 +239,8 @@ async def stream_prices(
             detail=f"单次最多订阅 {MAX_PRICE_STREAM_SYMBOLS} 个合约",
         )
     sf = request.app.state.session_factory
+    cfg = request.app.state.settings
+    secret_key = cfg.resolved_secret_key()
     market = getattr(request.app.state, "market_cache", None)
     binance = getattr(request.app.state, "binance", None)
     counts = _acquire_sse_slot(request, admin_id)
@@ -222,13 +253,14 @@ async def stream_prices(
                     break
                 if time.monotonic() - last_auth_check >= SSE_SESSION_RECHECK_SECONDS:
                     last_auth_check = time.monotonic()
-                    if not _is_session_active(sf, admin_id):
+                    if not await asyncio.to_thread(_is_session_active, sf, admin_id):
                         yield 'event: unauthorized\ndata: {"reason":"session_revoked"}\n\n'
                         break
                 source = "ws"
                 if market is not None and binance is not None and wanted:
                     try:
-                        source = await market.ensure_fresh(wanted, binance, max_age_ms=850)
+                        proxy_urls = None if market.ws_connected else await asyncio.to_thread(_global_proxy_urls, sf, secret_key)
+                        source = await market.ensure_fresh(wanted, binance, max_age_ms=850, proxy_urls=proxy_urls)
                     except Exception:
                         source = "rest"
                 payload_prices: dict[str, str] = {}
@@ -249,12 +281,9 @@ async def stream_prices(
                     "prices": payload_prices, "ts": eff_ts, "connected": bool(payload_prices), "source": source,
                 }
                 if trader_id and payload_prices:
-                    with sf() as session:
-                        trader = session.get(Trader, trader_id)
-                        if trader is not None and not trader.paused:
-                            equity, positions = portfolio_positions(session, trader, payload_prices)
-                            payload["equity"] = d_str(equity, 2)
-                            payload["positions"] = [p.model_dump() for p in positions]
+                    live_res = await asyncio.to_thread(_live_portfolio_payload, sf, trader_id, payload_prices)
+                    if live_res is not None:
+                        payload["equity"], payload["positions"] = live_res
                 yield f"event: prices\ndata: {json.dumps(payload)}\n\n"
                 await asyncio.sleep(1.0)
         finally:
@@ -284,20 +313,7 @@ def get_event_landing(
     trader = session.get(Trader, ev.trader_id)
     trader_out = trader_to_summary(session, trader) if trader is not None else None
     positions = portfolio_positions(session, trader)[1] if trader is not None else []
-    transfers = list(session.scalars(select(TransferRecord).where(TransferRecord.trader_id == ev.trader_id)).all())
-    cf = compute_in_position_deposit_stats(
-        [
-            TransferSummaryRow(
-                occurred_at_ms=tr.occurred_at_ms,
-                direction=tr.direction,
-                trans_type=tr.trans_type,
-                amount=to_decimal(tr.amount),
-                floating_pnl=to_decimal(tr.floating_pnl_at_time) if tr.floating_pnl_at_time is not None else None,
-                in_position=tr.in_position_flag,
-            )
-            for tr in transfers
-        ]
-    )
+    cf = compute_in_position_deposit_stats(load_transfer_summary_rows(session, [ev.trader_id]).get(ev.trader_id, []))
     return EventLandingOut(
         event=ev_out,
         trader=trader_out,

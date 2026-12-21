@@ -9,16 +9,12 @@ from sqlalchemy.orm import Session
 from ..config import Settings
 from ..db import immediate_transaction, now_ms
 from ..models import AdminSession
-from ..ports.exchange import ExchangeAdapter, ExchangeRegistry
+from ..ports.exchange import ExchangeAdapter
 from ..security import hash_session_token
 
 
 def get_app_settings(request: Request) -> Settings:
     return request.app.state.settings  # type: ignore[no-any-return]
-
-
-def get_exchange_registry(request: Request) -> ExchangeRegistry:
-    return request.app.state.exchanges  # type: ignore[no-any-return]
 
 
 def get_binance(request: Request) -> ExchangeAdapter:

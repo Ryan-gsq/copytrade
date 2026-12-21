@@ -21,7 +21,6 @@ class MarkPriceCache:
 
     def __init__(self) -> None:
         self._prices: dict[str, Decimal] = {}
-        self._funding: dict[str, Decimal] = {}
         self._ws_open: bool = False
         self._ws_last_msg_ms: int = 0
         self._last_update_ms: int = 0
@@ -55,9 +54,6 @@ class MarkPriceCache:
     def get(self, symbol: str) -> Decimal | None:
         return self._prices.get(symbol.upper())
 
-    def get_funding(self, symbol: str) -> Decimal | None:
-        return self._funding.get(symbol.upper())
-
     def snapshot(self) -> dict[str, Decimal]:
         return dict(self._prices)
 
@@ -70,7 +66,14 @@ class MarkPriceCache:
         if prices:
             self._last_update_ms = now
 
-    async def ensure_fresh(self, symbols: list[str], binance: object, *, max_age_ms: int = 900) -> str:
+    async def ensure_fresh(
+        self,
+        symbols: list[str],
+        binance: object,
+        *,
+        max_age_ms: int = 900,
+        proxy_urls: list[str | None] | None = None,
+    ) -> str:
         """Fetch REST (coalesced across callers) for any requested symbol whose individual quote is stale."""
         wanted = sorted({s.strip().upper() for s in symbols if s.strip()})
         ws_ok = self.ws_connected
@@ -88,9 +91,12 @@ class MarkPriceCache:
                 return "ws" if ws_ok else "rest"
             fetcher = getattr(binance, "get_mark_prices", None)
             if fetcher is not None:
-                fetched = await fetcher(stale)
-                if fetched:
-                    self.bulk_update(fetched)
+                candidates: list[str | None] = proxy_urls if proxy_urls else [None]
+                for proxy_url in candidates:
+                    fetched = await fetcher(stale, proxy_url=proxy_url) if proxy_url is not None else await fetcher(stale)
+                    if fetched:
+                        self.bulk_update(fetched)
+                        break
         return "rest"
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
@@ -124,9 +130,6 @@ class MarkPriceCache:
                                     su = str(sym).upper()
                                     self._prices[su] = to_decimal(mp)
                                     self._symbol_updated_ms[su] = now
-                                fr = entry.get("r")
-                                if sym and fr is not None:
-                                    self._funding[str(sym).upper()] = to_decimal(fr)
                             self._ws_last_msg_ms = now
                             self._last_update_ms = now
                             backoff = 3.0

@@ -6,6 +6,7 @@ import time
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from ..config import Settings
@@ -228,12 +229,18 @@ def change_password(
     if not verify_password(body.current_password, stored_pw):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="当前密码不正确")
     new_hash = hash_password(body.new_password)
+    ts = now_ms()
     with immediate_transaction(session):
         session.merge(
             AppSecret(
                 key=ADMIN_PASSWORD_HASH_KEY,
                 encrypted_value=encrypt_secret(new_hash, settings.resolved_secret_key()),
-                updated_at_ms=now_ms(),
+                updated_at_ms=ts,
             )
+        )
+        session.execute(
+            update(AdminSession)
+            .where(AdminSession.id != admin.id, AdminSession.revoked_at_ms.is_(None))
+            .values(revoked_at_ms=ts)
         )
     return {"ok": True}

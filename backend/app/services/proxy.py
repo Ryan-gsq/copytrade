@@ -5,11 +5,12 @@ import uuid
 from dataclasses import dataclass
 from urllib.parse import quote, urlparse
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..adapters.base import SourceUnavailableError
 from ..db import now_ms
 from ..models import ProxyNode, Trader
+from ..ports.exchange import SourceUnavailableError
 from ..security import InvalidEncryptionKey, decrypt_secret, encrypt_secret, sanitize_log_text
 
 COOLDOWN_STEPS_MS = [120_000, 300_000, 900_000]  # 2m -> 5m -> 15m
@@ -63,6 +64,37 @@ def candidate_proxies_for_trader(session: Session, trader: Trader, secret_key: s
         if node is None or not node.enabled:
             continue
         rp = ResolvedProxy(id=node.id, name=node.name, url=build_proxy_url(node, secret_key))
+        if node.status == "circuit_open" and (node.circuit_open_until_ms or 0) > ts:
+            cooled.append(rp)
+        else:
+            active.append(rp)
+    return active or cooled or [ResolvedProxy(id="DIRECT", name="DIRECT", url=None)]
+
+
+def candidate_proxies_global(
+    session: Session, secret_key: str, *, preferred_id: str | None = None
+) -> list[ResolvedProxy]:
+    """Return ordered enabled proxies for global calls (Discover, live mark prices): preferred -> custom -> DIRECT."""
+    nodes = list(
+        session.scalars(
+            select(ProxyNode)
+            .where(ProxyNode.enabled.is_(True))
+            .order_by(ProxyNode.is_builtin.asc(), ProxyNode.created_at_ms.asc())
+        ).all()
+    )
+    if preferred_id:
+        preferred = [n for n in nodes if n.id == preferred_id]
+        others = [n for n in nodes if n.id != preferred_id]
+        nodes = preferred + others
+    ts = now_ms()
+    active: list[ResolvedProxy] = []
+    cooled: list[ResolvedProxy] = []
+    for node in nodes:
+        try:
+            url = build_proxy_url(node, secret_key)
+        except SourceUnavailableError:
+            continue
+        rp = ResolvedProxy(id=node.id, name=node.name, url=url)
         if node.status == "circuit_open" and (node.circuit_open_until_ms or 0) > ts:
             cooled.append(rp)
         else:

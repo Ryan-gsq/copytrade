@@ -42,8 +42,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         app.state.settings = cfg
         app.state.engine = runtime.engine
         app.state.session_factory = runtime.session_factory
-        app.state.exchanges = runtime.exchanges
-        app.state.binance = runtime.default_exchange
+        app.state.binance = runtime.exchange
         app.state.market_cache = runtime.market_cache
         logger.info("Copytrade API started (db=%s, session_ttl_days=%d)", cfg.database_path, cfg.session_ttl_days)
         try:

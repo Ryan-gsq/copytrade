@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import signal
+from collections.abc import Awaitable, Callable
 
 from sqlalchemy import select
 
@@ -15,9 +16,34 @@ from .services.bootstrap import ensure_bootstrap
 from .services.collector import CollectorService
 from .services.ingest import flush_due_merge_windows
 from .services.outbox import OutboxDispatcher
+from .services.proxy import candidate_proxies_global
 from .wiring import build_channel_adapters, build_runtime
 
 logger = logging.getLogger("copytrade.worker")
+
+
+async def _run_bounded(
+    ids: list[str],
+    concurrency: int,
+    fn: Callable[[str], Awaitable[None]],
+    stop_event: asyncio.Event,
+) -> None:
+    if not ids:
+        return
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _one(tid: str) -> None:
+        if stop_event.is_set():
+            return
+        async with sem:
+            if stop_event.is_set():
+                return
+            try:
+                await fn(tid)
+            except Exception as exc:
+                logger.exception("Task failed for %s: %s", tid, exc)
+
+    await asyncio.gather(*(_one(tid) for tid in ids))
 
 
 async def run_worker() -> None:
@@ -29,11 +55,12 @@ async def run_worker() -> None:
     with sf() as session:
         _, vapid_priv = ensure_bootstrap(session, cfg)
 
-    binance = runtime.default_exchange
+    binance = runtime.exchange
     market = runtime.market_cache
     collector = CollectorService(sf, cfg, binance, market)
     adapters = build_channel_adapters(cfg, vapid_priv)
     dispatcher = OutboxDispatcher(sf, cfg, adapters)
+    secret_key = cfg.resolved_secret_key()
 
     stop_event = asyncio.Event()
 
@@ -52,20 +79,33 @@ async def run_worker() -> None:
     if cfg.enable_market_ws:
         ws_task = asyncio.create_task(market.run_forever(stop_event), name="market-ws")
 
-    async def _poll_loop() -> None:
+    async def _live_poll_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                with sf() as session:
+                    ids = list(
+                        session.scalars(
+                            select(Trader.id).where(Trader.paused.is_(False), Trader.initial_sync_done.is_(True))
+                        ).all()
+                    )
+                await _run_bounded(ids, 4, collector.poll_live, stop_event)
+            except Exception as exc:
+                logger.exception("Live poll loop error: %s", exc)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
+
+    async def _backfill_loop() -> None:
         while not stop_event.is_set():
             try:
                 with sf() as session:
                     ids = list(session.scalars(select(Trader.id).where(Trader.paused.is_(False))).all())
-                for tid in ids:
-                    if stop_event.is_set():
-                        break
-                    await collector.poll_trader(tid)
-                    await asyncio.sleep(0.3)
+                await _run_bounded(ids, 2, collector.poll_backfill, stop_event)
             except Exception as exc:
-                logger.exception("Poll loop error: %s", exc)
+                logger.exception("Backfill loop error: %s", exc)
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                await asyncio.wait_for(stop_event.wait(), timeout=5.0)
             except TimeoutError:
                 pass
 
@@ -109,7 +149,6 @@ async def run_worker() -> None:
         while not stop_event.is_set():
             try:
                 if not market.ws_connected:
-                    # Keep live quotes & MFE/MAE peaks fresh via REST fallback even when all browsers are closed
                     with sf() as session:
                         active_syms = list(
                             session.scalars(
@@ -119,9 +158,10 @@ async def run_worker() -> None:
                                 .distinct()
                             ).all()
                         )
+                        proxy_urls = [p.url for p in candidate_proxies_global(session, secret_key)]
                     real_syms = [s for s in active_syms if s]
                     if real_syms:
-                        await market.ensure_fresh(real_syms, binance, max_age_ms=2500)
+                        await market.ensure_fresh(real_syms, binance, max_age_ms=2500, proxy_urls=proxy_urls)
                 collector.sync_live_peaks()
             except Exception as exc:
                 logger.debug("Peak sync error: %s", exc)
@@ -132,7 +172,8 @@ async def run_worker() -> None:
 
     logger.info("Copytrade worker started (db=%s)", cfg.database_path)
     tasks = [
-        asyncio.create_task(_poll_loop(), name="poll"),
+        asyncio.create_task(_live_poll_loop(), name="live-poll"),
+        asyncio.create_task(_backfill_loop(), name="backfill"),
         asyncio.create_task(_outbox_and_merge_loop(), name="outbox"),
         asyncio.create_task(_heartbeat_loop(), name="heartbeat"),
         asyncio.create_task(_peak_sync_loop(), name="peak-sync"),

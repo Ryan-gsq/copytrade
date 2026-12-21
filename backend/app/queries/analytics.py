@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import and_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..db import now_ms
@@ -31,10 +31,7 @@ from ..models import (
     ClosedPosition,
     CopyistLifecycle,
     DailyEquityCashflow,
-    ProjectionHead,
     Trader,
-    TransferContextProjection,
-    TransferRecord,
 )
 from ..schemas import (
     AnalyticsOut,
@@ -42,6 +39,7 @@ from ..schemas import (
     EquityCashflowOut,
     EquityCashflowPointOut,
 )
+from ..services.presenter import load_transfer_summary_rows
 from ..storage.projections import needs_rebuild
 
 
@@ -63,54 +61,9 @@ class AnalysisWindow:
 
 
 def _load_transfer_summary_rows(session: Session, trader_id: str, window: AnalysisWindow) -> list[TransferSummaryRow]:
-    stmt = (
-        select(
-            TransferRecord.occurred_at_ms,
-            TransferRecord.direction,
-            TransferRecord.trans_type,
-            TransferRecord.amount,
-            TransferRecord.floating_pnl_at_time,
-            TransferRecord.in_position_flag,
-            TransferContextProjection.run_id,
-            TransferContextProjection.floating_pnl_at_time.label("ctx_fpnl"),
-            TransferContextProjection.in_position_flag.label("ctx_in_pos"),
-        )
-        .outerjoin(
-            ProjectionHead,
-            and_(
-                ProjectionHead.trader_id == TransferRecord.trader_id,
-                ProjectionHead.name == "transfer_context",
-            ),
-        )
-        .outerjoin(
-            TransferContextProjection,
-            and_(
-                TransferContextProjection.run_id == ProjectionHead.active_run_id,
-                TransferContextProjection.transfer_id == TransferRecord.id,
-            ),
-        )
-        .where(
-            TransferRecord.trader_id == trader_id,
-            TransferRecord.occurred_at_ms >= window.start_ms,
-            TransferRecord.occurred_at_ms < window.end_ms,
-        )
-    )
-    rows: list[TransferSummaryRow] = []
-    for r in session.execute(stmt).all():
-        has_ctx = r.run_id is not None
-        fpnl_raw = r.ctx_fpnl if has_ctx else r.floating_pnl_at_time
-        in_pos = bool(r.ctx_in_pos) if has_ctx else bool(r.in_position_flag)
-        rows.append(
-            TransferSummaryRow(
-                occurred_at_ms=r.occurred_at_ms,
-                direction=r.direction,
-                trans_type=r.trans_type,
-                amount=to_decimal(r.amount),
-                floating_pnl=to_decimal(fpnl_raw) if fpnl_raw is not None else None,
-                in_position=in_pos,
-            )
-        )
-    return rows
+    return load_transfer_summary_rows(
+        session, [trader_id], start_ms=window.start_ms, end_ms=window.end_ms
+    ).get(trader_id, [])
 
 
 def get_trader_equity_cashflow(

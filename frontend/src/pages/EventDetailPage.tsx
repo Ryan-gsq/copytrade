@@ -87,7 +87,7 @@ export function EventDetailPage() {
                   划转前权益 {fmtUsd(String(payload.equity_before))}
                 </div>
               ) : null}
-              {payload.floating_pnl !== undefined ? (
+              {payload.floating_pnl != null ? (
                 <div className={`num text-[12px] ${pnlColor(String(payload.floating_pnl))}`}>
                   当时浮盈亏 {fmtUsd(String(payload.floating_pnl), { signed: true })}
                 </div>

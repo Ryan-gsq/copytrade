@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { triggerUnauthorized } from '../api/client';
 import type { FeedEvent } from '../api/types';
 
 export function useSSE(enabled: boolean) {
@@ -16,6 +17,11 @@ export function useSSE(enabled: boolean) {
 
     es.addEventListener('ready', () => setConnected(true));
     es.addEventListener('heartbeat', () => setConnected(true));
+    es.addEventListener('unauthorized', () => {
+      es.close();
+      setConnected(false);
+      triggerUnauthorized();
+    });
     es.addEventListener('feed', (evt) => {
       setConnected(true);
       try {

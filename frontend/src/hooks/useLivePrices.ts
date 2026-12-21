@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { triggerUnauthorized } from '../api/client';
 import type { ActivePosition } from '../api/types';
 
 interface LivePortfolio {
@@ -48,6 +49,11 @@ export function useLivePrices(traderId: string, symbols: string[], enabled: bool
       } catch {
         setLive(null);
       }
+    });
+    es.addEventListener('unauthorized', () => {
+      es.close();
+      setLive(null);
+      triggerUnauthorized();
     });
     es.onerror = () => setLive(null);
     return () => {

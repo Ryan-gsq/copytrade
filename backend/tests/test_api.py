@@ -3,9 +3,33 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
 
 from app.config import Settings
+from app.db import immediate_transaction, now_ms
 from app.main import create_app
+from app.models import (
+    ActivePosition,
+    ClosedPosition,
+    CopyistLifecycle,
+    DailyEquityCashflow,
+    FeedEvent,
+    NotificationTarget,
+    OrderRecord,
+    OutboxTask,
+    PendingMergeWindow,
+    ProjectionHead,
+    ProjectionRun,
+    ProxyNode,
+    RiskHistory,
+    RiskRule,
+    RiskState,
+    SubscriptionOverride,
+    SyncState,
+    Trader,
+    TransferContextProjection,
+    TransferRecord,
+)
 
 
 def test_pwa_defaults_and_no_telegram_group(authed_client: TestClient) -> None:
@@ -77,9 +101,18 @@ def test_proxy_and_rules_endpoints(authed_client: TestClient) -> None:
     assert batch.status_code == 201
     assert len(batch.json()) == 2
 
-    # Risk rule version bump
+    # Risk rule version bump and strict numeric threshold validation
     rules = authed_client.get("/api/settings/rules").json()
     lev = next(r for r in rules if r["metric"] == "nominal_leverage")
+    for bad_body in (
+        {"trigger_value": ""},
+        {"trigger_value": "abc"},
+        {"trigger_value": "0"},
+        {"trigger_value": "-5"},
+        {"trigger_value": "5", "recover_value": "6"},
+        {"recover_value": "-1"},
+    ):
+        assert authed_client.patch(f"/api/settings/rules/{lev['id']}", json=bad_body).status_code == 400
     upd = authed_client.patch(f"/api/settings/rules/{lev['id']}", json={"trigger_value": "8", "recover_value": "5"})
     assert upd.status_code == 200
     assert upd.json()["version"] == lev["version"] + 1
@@ -143,3 +176,223 @@ def test_demo_seed_endpoints(tmp_path: Path) -> None:
 
         orders = tc.get("/api/traders/binance:demo-nomal/orders").json()
         assert orders["total"] == 0 and orders["items"] == []
+
+
+def test_delete_trader_purges_all_associated_data(tmp_path: Path) -> None:
+    cfg = Settings(
+        admin_username="admin",
+        admin_password="delete-password-123",
+        database_path=str(tmp_path / "delete.sqlite3"),
+        enable_market_ws=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as tc:
+        assert tc.post("/api/auth/login", json={"username": "admin", "password": "delete-password-123"}).status_code == 200
+        sf = app.state.session_factory
+        ts = now_ms()
+        del_id = "binance:1111111111111111111"
+        keep_id = "binance:2222222222222222222"
+
+        with sf() as s, immediate_transaction(s):
+            target = NotificationTarget(
+                id="tg-del-test",
+                channel="telegram",
+                label="TG",
+                destination="123456",
+                created_at_ms=ts,
+            )
+            s.add(target)
+            for tid, pid, name in ((del_id, "1111111111111111111", "ToDelete"), (keep_id, "2222222222222222222", "ToKeep")):
+                s.add(
+                    Trader(
+                        id=tid,
+                        portfolio_id=pid,
+                        nickname=name,
+                        sync_started_at_ms=ts,
+                        created_at_ms=ts,
+                    )
+                )
+            s.flush()
+            for tid in (del_id, keep_id):
+                s.add(
+                    ActivePosition(
+                        trader_id=tid,
+                        symbol="BTCUSDT",
+                        position_side="LONG",
+                        lifecycle_id=f"lc:{tid}",
+                        quantity="1",
+                        entry_price="50000",
+                        mark_price="50000",
+                        opened_at_ms=ts,
+                        updated_at_ms=ts,
+                        mfe_at_ms=ts,
+                        mae_at_ms=ts,
+                    )
+                )
+                s.add(
+                    ClosedPosition(
+                        trader_id=tid,
+                        lifecycle_id=f"closed:{tid}",
+                        symbol="ETHUSDT",
+                        position_side="SHORT",
+                        opened_at_ms=ts - 10_000,
+                        closed_at_ms=ts,
+                    )
+                )
+                s.add(
+                    OrderRecord(
+                        trader_id=tid,
+                        source_id=f"ord:{tid}",
+                        symbol="BTCUSDT",
+                        side="BUY",
+                        executed_qty="1",
+                        avg_price="50000",
+                        order_time_ms=ts,
+                        order_update_time_ms=ts,
+                    )
+                )
+                tr = TransferRecord(
+                    trader_id=tid,
+                    source_id=f"tr:{tid}",
+                    occurred_at_ms=ts,
+                    direction="DEPOSIT",
+                    trans_type="LEAD_DEPOSIT",
+                    amount="1000",
+                )
+                s.add(tr)
+                s.add(DailyEquityCashflow(trader_id=tid, date_utc="2026-12-21"))
+                s.add(
+                    CopyistLifecycle(
+                        trader_id=tid,
+                        copy_portfolio_id=f"cp:{tid}",
+                        nickname="Copier",
+                        entry_time_ms=ts,
+                        first_seen_at_ms=ts,
+                        last_seen_at_ms=ts,
+                    )
+                )
+                s.add(
+                    PendingMergeWindow(
+                        trader_id=tid,
+                        symbol="BTCUSDT",
+                        position_side="LONG",
+                        action="ADD",
+                        started_at_ms=ts,
+                        flush_at_ms=ts + 5000,
+                        last_event_at_ms=ts,
+                        qty_before="1",
+                        qty_after="2",
+                        avg_price="50000",
+                    )
+                )
+                s.add(
+                    RiskRule(
+                        id=f"override:{tid}:nominal_leverage",
+                        trader_id=tid,
+                        metric="nominal_leverage",
+                        name="名义杠杆超限",
+                        trigger_value="8",
+                        recover_value="6",
+                        updated_at_ms=ts,
+                    )
+                )
+                s.add(
+                    RiskState(
+                        trader_id=tid,
+                        rule_id="rule:nominal_leverage",
+                        scope_key="portfolio",
+                        triggered=True,
+                        last_value="9",
+                        last_transition_at_ms=ts,
+                    )
+                )
+                s.add(
+                    RiskHistory(
+                        trader_id=tid,
+                        rule_id="rule:nominal_leverage",
+                        rule_name="名义杠杆超限",
+                        metric="nominal_leverage",
+                        transition="TRIGGERED",
+                        observed_value="9",
+                        threshold_value="8",
+                        occurred_at_ms=ts,
+                    )
+                )
+                evt_id = f"evt:{tid}"
+                s.add(
+                    FeedEvent(
+                        id=evt_id,
+                        trader_id=tid,
+                        trader_name=tid,
+                        primary_topic="position",
+                        matched_topics_json='["position"]',
+                        action="OPEN",
+                        title="开仓",
+                        summary="摘要",
+                        occurred_at_ms=ts,
+                        created_at_ms=ts,
+                    )
+                )
+                s.add(
+                    SubscriptionOverride(
+                        trader_id=tid,
+                        target_id=target.id,
+                        topic="position",
+                        state="on",
+                        updated_at_ms=ts,
+                    )
+                )
+                s.add(SyncState(trader_id=tid, stream="positions", lane="live"))
+                run = ProjectionRun(
+                    trader_id=tid,
+                    name="transfer_context",
+                    started_at_ms=ts,
+                )
+                s.add(run)
+                s.flush()
+                s.add(ProjectionHead(trader_id=tid, name="transfer_context", active_run_id=run.id))
+                s.add(TransferContextProjection(run_id=run.id, transfer_id=tr.id))
+                s.add(
+                    OutboxTask(
+                        event_id=evt_id,
+                        target_id=target.id,
+                        channel="telegram",
+                        target_label="TG",
+                        next_attempt_at_ms=ts,
+                        created_at_ms=ts,
+                    )
+                )
+
+        res = tc.delete(f"/api/traders/{del_id}")
+        assert res.status_code == 200 and res.json() == {"ok": True}
+        assert tc.delete(f"/api/traders/{del_id}").status_code == 404
+
+        with sf() as s:
+            assert s.get(Trader, del_id) is None
+            assert s.get(Trader, keep_id) is not None
+            for model in (
+                ActivePosition,
+                ClosedPosition,
+                OrderRecord,
+                TransferRecord,
+                DailyEquityCashflow,
+                CopyistLifecycle,
+                PendingMergeWindow,
+                RiskRule,
+                RiskState,
+                RiskHistory,
+                FeedEvent,
+                SubscriptionOverride,
+                SyncState,
+                ProjectionRun,
+                ProjectionHead,
+            ):
+                assert s.scalar(select(func.count()).select_from(model).where(model.trader_id == del_id)) == 0
+                assert s.scalar(select(func.count()).select_from(model).where(model.trader_id == keep_id)) == 1
+            assert s.scalar(select(func.count()).select_from(OutboxTask).where(OutboxTask.event_id == f"evt:{del_id}")) == 0
+            assert s.scalar(select(func.count()).select_from(OutboxTask).where(OutboxTask.event_id == f"evt:{keep_id}")) == 1
+            assert s.scalar(select(func.count()).select_from(TransferContextProjection)) == 1
+            # Global rules, targets, and proxies remain intact
+            assert (s.scalar(select(func.count()).select_from(RiskRule).where(RiskRule.trader_id.is_(None))) or 0) >= 4
+            assert s.get(NotificationTarget, "tg-del-test") is not None
+            assert s.get(ProxyNode, "DIRECT") is not None

@@ -16,7 +16,6 @@ from ..domain.identity import PortfolioKey
 from ..domain.position_risk import Schedules, Tier
 from ..domain.types import ZERO, PositionSnapshotItem, TransferFact, to_decimal
 from ..ports.exchange import (
-    ExchangeCapabilities,
     InvalidPayloadError,
     RateLimitError,
     RegionBlockedError,
@@ -53,7 +52,6 @@ class BinanceAdapter:
     """Read-only Binance Futures Copy-Trade & Market Data adapter with proxy pooling."""
 
     name: str = "binance"
-    capabilities: ExchangeCapabilities = ExchangeCapabilities(order_history_cooldown_seconds=2.2)
 
     def __init__(self, timeout: float = 12.0) -> None:
         self._timeout = timeout

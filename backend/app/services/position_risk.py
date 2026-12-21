@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any
 
 from sqlalchemy import select
@@ -29,6 +30,11 @@ MAX_SCHEDULE_AGE_MS = 24 * 3_600_000
 MAX_EQUITY_AGE_MS = 15 * 60_000
 
 
+@lru_cache(maxsize=2048)
+def _parse_tiers(tiers_json: str) -> tuple[Tier, ...]:
+    return tuple(Tier(*(Decimal(v) for v in tier)) for tier in json.loads(tiers_json))
+
+
 def load_schedules(session: Session, symbols: set[str]) -> Schedules:
     if not symbols:
         return {}
@@ -36,10 +42,7 @@ def load_schedules(session: Session, symbols: set[str]) -> Schedules:
         MaintenanceSchedule.symbol.in_(symbols),
         MaintenanceSchedule.fetched_at_ms >= now_ms() - MAX_SCHEDULE_AGE_MS,
     ))
-    return {
-        row.symbol: [Tier(*(Decimal(v) for v in tier)) for tier in json.loads(row.tiers_json)]
-        for row in rows
-    }
+    return {row.symbol: list(_parse_tiers(row.tiers_json)) for row in rows}
 
 
 def estimate_liquidations(

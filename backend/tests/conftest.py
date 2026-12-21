@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -27,21 +28,21 @@ def tmp_settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture()
-def session_factory(tmp_settings: Settings) -> sessionmaker[Session]:
+def session_factory(tmp_settings: Settings) -> Iterator[sessionmaker[Session]]:
     engine = create_db_engine(tmp_settings)
     init_schema(engine, tmp_settings)
     sf = create_session_factory(engine)
     with sf() as session:
         ensure_bootstrap(session, tmp_settings)
-    yield sf  # type: ignore[misc]
+    yield sf
     engine.dispose()
 
 
 @pytest.fixture()
-def client(tmp_settings: Settings) -> TestClient:
+def client(tmp_settings: Settings) -> Iterator[TestClient]:
     app = create_app(tmp_settings)
     with TestClient(app) as tc:
-        yield tc  # type: ignore[misc]
+        yield tc
 
 
 @pytest.fixture()

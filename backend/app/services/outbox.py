@@ -155,9 +155,6 @@ class OutboxDispatcher:
                 ),
             )
 
-    def claim_one(self, *, current_ms: int | None = None) -> ClaimedTask | None:
-        return self.claim_next(current_ms=current_ms).task
-
     async def dispatch_one(self, *, current_ms: int | None = None) -> bool:
         claimed: ClaimedTask | None = None
         for _ in range(MAX_CANCEL_SKIP_PER_DISPATCH + 1):

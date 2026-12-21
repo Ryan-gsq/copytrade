@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from typing import cast
 
 import pytest
 from sqlalchemy import select
@@ -66,7 +67,8 @@ def test_arbitrary_symbols_and_utc8_histogram() -> None:
     assert syms == {"SOXLUSDT", "KORUUSDT", "ANTHROPICUSDT"}
 
     hist = aggregate_entry_hours(rows)
-    h22 = next(h for h in hist["hours"] if h["hour"] == 22)  # type: ignore[union-attr]
+    hours = cast(list[dict[str, int]], hist["hours"])
+    h22 = next(h for h in hours if h["hour"] == 22)
     assert h22["count"] == 3
 
     mfe = aggregate_mfe_mae(rows)
@@ -76,7 +78,8 @@ def test_arbitrary_symbols_and_utc8_histogram() -> None:
     # Timezone shift: UTC+8 22:30 -> UTC 14:30
     hist_utc = aggregate_entry_hours(rows, tz_name="UTC")
     assert hist_utc["timezone"] == "UTC"
-    h14 = next(h for h in hist_utc["hours"] if h["hour"] == 14)  # type: ignore[union-attr]
+    hours_utc = cast(list[dict[str, int]], hist_utc["hours"])
+    h14 = next(h for h in hours_utc if h["hour"] == 14)
     assert h14["count"] == 3
 
 

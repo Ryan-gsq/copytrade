@@ -5,7 +5,7 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..db import immediate_transaction, now_ms
@@ -44,9 +44,7 @@ from ..models import (
     ActivePosition,
     ClosedPosition,
     CopyistLifecycle,
-    CopyistSnapshot,
     FeedEvent,
-    Observation,
     OutboxTask,
     PendingMergeWindow,
     RiskHistory,
@@ -62,36 +60,6 @@ from .policies import (
     load_target_subscriptions,
 )
 from .position_risk import alert_metrics, equity_at_changes, snapshot_equity, value_portfolio
-
-
-def _record_observation(
-    session: Session,
-    *,
-    trader_id: str,
-    stream: str,
-    source_id: str,
-    source_at_ms: int,
-    historical: bool,
-    payload: dict[str, Any],
-) -> bool:
-    """Insert immutable observation; returns True if new, False if duplicate."""
-    stmt = insert_or_ignore(
-        session,
-        Observation,
-        values={
-            "trader_id": trader_id,
-            "stream": stream,
-            "source_id": source_id,
-            "source_at_ms": source_at_ms,
-            "collected_at_ms": now_ms(),
-            "historical": historical,
-            "quality": "trusted",
-            "payload_json": json.dumps(payload, ensure_ascii=False, default=str),
-        },
-        index_elements=["trader_id", "stream", "source_id"],
-    )
-    res = session.execute(stmt.returning(Observation.id)).first()
-    return res is not None
 
 
 def publish_event_in_tx(
@@ -391,7 +359,8 @@ def ingest_position_snapshot(
 ) -> list[PositionDelta]:
     """Reconcile positions, publish eligible changes and checkpoint the poll atomically."""
     normalized = normalize_positions(items)
-    untrusted = {s.upper() for s in (untrusted_symbols or set())}
+    reconstruct_untrusted = {s.upper() for s in (untrusted_symbols or set())}
+    untrusted = set(reconstruct_untrusted)
     all_estimated = bool(normalized) and all(p.is_estimated for p in normalized.values())
     do_risk = (not all_estimated) if evaluate_risk is None else evaluate_risk
     with immediate_transaction(session):
@@ -433,6 +402,7 @@ def ingest_position_snapshot(
         )
         historical = historical or switching
         progress: dict[str, Any] = {"hidden": hidden}
+        filled_symbols: set[str] = set()
         if replay_orders is not None:
             last_id = cursor.get("order_id", 0)
             # Existing installations have a poll timestamp but no order cursor until the first upgrade.
@@ -441,14 +411,48 @@ def ingest_position_snapshot(
                 since = max(since, trader.last_position_poll_ms)
             progress["order_id"] = max((o["id"] for o in replay_orders), default=last_id)
             fills = [o for o in replay_orders if o["id"] > last_id and o["order_update_time_ms"] >= since]
+            filled_symbols = {str(o["symbol"]).upper() for o in fills if o.get("symbol")}
             changes = [] if historical else replay_live_deltas(prev_map, normalized, fills, untrusted)
         else:
             changes = [
                 (at_ms, d) for d in diff_positions(prev_map, normalized, one_way_symbols=one_way_symbols)
                 if d.symbol not in untrusted
             ]
+        # Heal stale ghost positions when full replay is trusted and closing evidence exists,
+        # while still keeping missing positions that have neither new fills nor confirmed closure.
+        reconciled_closed_keys: set[tuple[str, str]] = set()
+        if replay_orders is not None and not historical:
+            for key, prev_row in row_map.items():
+                sym_u = prev_row.symbol.upper()
+                if key in normalized or sym_u in reconstruct_untrusted or sym_u not in untrusted:
+                    continue
+                has_evidence = sym_u in filled_symbols
+                if not has_evidence:
+                    has_evidence = (
+                        session.scalar(
+                            select(ClosedPosition.id)
+                            .where(
+                                ClosedPosition.trader_id == trader_id,
+                                ClosedPosition.source != "snapshot_lifecycle",
+                                ClosedPosition.symbol == prev_row.symbol,
+                                ClosedPosition.position_side == prev_row.position_side,
+                                ClosedPosition.closed_at_ms >= prev_row.opened_at_ms,
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
+                if has_evidence:
+                    reconciled_closed_keys.add(key)
+        kept_untrusted = set(reconstruct_untrusted)
+        for sym_u in untrusted - reconstruct_untrusted:
+            if any(
+                key[0].upper() == sym_u and key not in normalized and key not in reconciled_closed_keys
+                for key in row_map
+            ):
+                kept_untrusted.add(sym_u)
         deltas = [delta for _, delta in changes]
-        do_risk = do_risk and not untrusted
+        do_risk = do_risk and not kept_untrusted
         priced = do_risk and all(p.mark_price > ZERO for p in items if p.quantity != ZERO)
         progress["priced"] = priced
         if not historical and priced and cursor.get("priced", True):
@@ -493,8 +497,8 @@ def ingest_position_snapshot(
         # Archive closed/reversed lifecycles and delete removed active positions
         for key, prev_row in row_map.items():
             if key not in normalized:
-                if prev_row.symbol.upper() in untrusted:
-                    # Keep last trusted row when reconstruction for this symbol is untrusted
+                if prev_row.symbol.upper() in kept_untrusted:
+                    # Keep last trusted row when reconstruction or unconfirmed drop is untrusted
                     continue
                 if not historical and not prev_row.is_estimated:
                     realized = to_decimal(prev_row.unrealized_pnl)
@@ -674,26 +678,27 @@ def ingest_position_snapshot(
         if do_risk:
             total_notional = sum((p.notional_value for p in normalized.values()), ZERO)
             total_upnl = sum((p.unrealized_pnl for p in normalized.values()), ZERO)
-            open_loss_pct = max((-total_upnl / equity * HUNDRED) if equity > ZERO else ZERO, ZERO)
-            _evaluate_metric_in_tx(
-                session,
-                trader=trader,
-                metric="open_position_loss_pct",
-                estimated=hidden,
-                scope_key="portfolio",
-                value=open_loss_pct,
-                at_ms=at_ms,
-                historical=historical,
-                context={
-                    "floating_pnl": d_str(total_upnl, 2) or "0",
-                    "account_equity": d_str(equity, 2) or "0",
-                },
-                evidence={
-                    "floating_pnl": d_str(total_upnl, 2),
-                    "account_equity": d_str(equity, 2),
-                    "position_count": len(normalized),
-                },
-            )
+            if equity > ZERO or total_upnl >= ZERO:
+                open_loss_pct = max((-total_upnl / equity * HUNDRED) if equity > ZERO else ZERO, ZERO)
+                _evaluate_metric_in_tx(
+                    session,
+                    trader=trader,
+                    metric="open_position_loss_pct",
+                    estimated=hidden,
+                    scope_key="portfolio",
+                    value=open_loss_pct,
+                    at_ms=at_ms,
+                    historical=historical,
+                    context={
+                        "floating_pnl": d_str(total_upnl, 2) or "0",
+                        "account_equity": d_str(equity, 2) or "0",
+                    },
+                    evidence={
+                        "floating_pnl": d_str(total_upnl, 2),
+                        "account_equity": d_str(equity, 2),
+                        "position_count": len(normalized),
+                    },
+                )
             if equity > ZERO:
                 lev = total_notional / equity
                 _evaluate_metric_in_tx(
@@ -790,24 +795,24 @@ def ingest_transfers(
             else floating_pnl_override
         )
         cur_margin = snapshot_equity(trader) if equity_before_override is None else equity_before_override
+        fact_ids = [f.source_id for f in ordered]
+        seen_source_ids: set[str] = (
+            set(
+                session.scalars(
+                    select(TransferRecord.source_id).where(
+                        TransferRecord.trader_id == trader_id,
+                        TransferRecord.source_id.in_(fact_ids),
+                    )
+                ).all()
+            )
+            if fact_ids
+            else set()
+        )
 
         for fact in ordered:
-            is_new = _record_observation(
-                session,
-                trader_id=trader_id,
-                stream="transfer",
-                source_id=fact.source_id,
-                source_at_ms=fact.occurred_at_ms,
-                historical=historical,
-                payload={
-                    "direction": fact.direction,
-                    "trans_type": fact.trans_type,
-                    "coin": fact.coin,
-                    "amount": d_str(fact.amount),
-                },
-            )
-            if not is_new:
+            if fact.source_id in seen_source_ids:
                 continue
+            seen_source_ids.add(fact.source_id)
             inserted_count += 1
             is_hist = historical or (fact.occurred_at_ms < trader.sync_started_at_ms)
             # Determine if historical transfer fell inside an active closed position window
@@ -1078,6 +1083,7 @@ def _evaluate_metric_in_tx(
                 f" · 当前持仓合计浮盈亏 {context.get('floating_pnl', '0')} USDT"
                 f" · 账户权益 {context.get('account_equity', '0')} USDT"
             )
+        summary_prefix = "当前持仓浮亏占账户" if rule.metric == "open_position_loss_pct" else "当前"
         publish_event_in_tx(
             session,
             trader=trader,
@@ -1088,7 +1094,7 @@ def _evaluate_metric_in_tx(
             symbol=ev_symbol,
             position_side=ev_side,
             title=f"{rule.name}{scope_prefix} {val_txt}{rule.unit}",
-            summary=f"当前持仓浮亏占账户 {val_txt}{rule.unit}，已越过触发线 {trig_txt}{rule.unit}{summary_tail}{context_tail}",
+            summary=f"{summary_prefix} {val_txt}{rule.unit}，已越过触发线 {trig_txt}{rule.unit}{summary_tail}{context_tail}",
             occurred_at_ms=at_ms,
             has_risk=True,
             risk_reason=f"{rule.name}{scope_prefix} {val_txt}{rule.unit} ≥ {trig_txt}{rule.unit}{context_tail} · 规则 v{rule.version}",
@@ -1125,25 +1131,6 @@ def _evaluate_metric_in_tx(
     return res.transition
 
 
-def evaluate_risk_metric(
-    session: Session,
-    *,
-    trader_id: str,
-    metric: str,
-    value: Decimal,
-    at_ms: int,
-    scope_key: str = "portfolio",
-    historical: bool = False,
-) -> str | None:
-    with immediate_transaction(session):
-        trader = session.get(Trader, trader_id)
-        if trader is None:
-            return None
-        return _evaluate_metric_in_tx(
-            session, trader=trader, metric=metric, scope_key=scope_key, value=value, at_ms=at_ms, historical=historical
-        )
-
-
 def ingest_copyist_snapshot(
     session: Session,
     *,
@@ -1152,7 +1139,7 @@ def ingest_copyist_snapshot(
     rows: list[dict[str, Any]],
     is_complete: bool,
 ) -> bool:
-    """Persist copyist snapshot and diff lifecycle ONLY when snapshot pagination is complete."""
+    """Diff copyist lifecycle ONLY when snapshot pagination is complete."""
     if not is_complete:
         return False
     with immediate_transaction(session):
@@ -1162,6 +1149,12 @@ def ingest_copyist_snapshot(
         if trader.copier_observation_start_ms is None:
             trader.copier_observation_start_ms = captured_at_ms
 
+        existing_by_cpid = {
+            life.copy_portfolio_id: life
+            for life in session.scalars(
+                select(CopyistLifecycle).where(CopyistLifecycle.trader_id == trader_id)
+            ).all()
+        }
         seen_ids: set[str] = set()
         for r in rows:
             cpid = str(r.get("copyPortfolioId") or "").strip()
@@ -1174,30 +1167,7 @@ def ingest_copyist_snapshot(
             roi = d_str(to_decimal(r.get("totalRoi")), 2) or "0"
             entry_ms = int(r.get("createTime") or captured_at_ms)
 
-            session.execute(
-                insert_or_ignore(
-                    session,
-                    CopyistSnapshot,
-                    values={
-                        "trader_id": trader_id,
-                        "captured_at_ms": captured_at_ms,
-                        "copy_portfolio_id": cpid,
-                        "nickname": nick,
-                        "margin_balance": bal,
-                        "total_pnl": pnl,
-                        "total_roi_pct": roi,
-                        "entry_time_ms": entry_ms,
-                    },
-                    index_elements=["trader_id", "captured_at_ms", "copy_portfolio_id"],
-                )
-            )
-
-            life = session.scalar(
-                select(CopyistLifecycle).where(
-                    CopyistLifecycle.trader_id == trader_id,
-                    CopyistLifecycle.copy_portfolio_id == cpid,
-                )
-            )
+            life = existing_by_cpid.get(cpid)
             if life is None:
                 session.add(
                     CopyistLifecycle(
@@ -1223,25 +1193,8 @@ def ingest_copyist_snapshot(
                 life.total_roi_pct = roi
 
         # Mark previously active copiers absent from this COMPLETE snapshot as exited (including empty snapshots)
-        active_rows = list(
-            session.scalars(
-                select(CopyistLifecycle).where(
-                    CopyistLifecycle.trader_id == trader_id,
-                    CopyistLifecycle.status == "active",
-                )
-            ).all()
-        )
-        for life in active_rows:
-            if life.copy_portfolio_id not in seen_ids:
+        for cpid, life in existing_by_cpid.items():
+            if life.status == "active" and cpid not in seen_ids:
                 life.status = "exited"
                 life.exited_at_ms = captured_at_ms
-
-        # Keep snapshots bounded: prune snapshots older than 14 days
-        cutoff = captured_at_ms - 14 * 86_400_000
-        session.execute(
-            delete(CopyistSnapshot).where(
-                CopyistSnapshot.trader_id == trader_id,
-                CopyistSnapshot.captured_at_ms < cutoff,
-            )
-        )
     return True

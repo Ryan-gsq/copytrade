@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Trash2,
   Volume2,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -22,6 +23,7 @@ export function WatchlistPage() {
   const qc = useQueryClient();
   const [sort, setSort] = useState<'risk' | 'pnl' | 'leverage' | 'recent' | 'pnl30'>('risk');
   const [view, setView] = useState<'table' | 'card'>('table');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const { data: traders = [], isLoading } = useQuery({
     queryKey: ['traders', sort],
@@ -45,6 +47,37 @@ export function WatchlistPage() {
     mutationFn: (id: string) => api.refreshTrader(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['traders'] }),
   });
+
+  const unfollowTrader = useMutation({
+    mutationFn: (id: string) => api.unfollowTrader(id),
+    onSuccess: (_res, id) => {
+      setDeleteError(null);
+      for (const prefix of [
+        'trader',
+        'trader-equity',
+        'trader-analytics',
+        'trader-transfers',
+        'trader-orders',
+        'trader-closed-positions',
+        'trader-risk-history',
+        'trader-matrix',
+        'trader-rules',
+      ]) {
+        qc.removeQueries({ queryKey: [prefix, id] });
+      }
+      void qc.invalidateQueries({ queryKey: ['traders'] });
+      void qc.invalidateQueries({ queryKey: ['feed'] });
+      void qc.invalidateQueries({ queryKey: ['discover'] });
+      void qc.invalidateQueries({ queryKey: ['discover-preview'] });
+    },
+    onError: (err) => setDeleteError(err instanceof Error ? err.message : '删除失败'),
+  });
+
+  const handleDelete = (t: TraderSummary) => {
+    if (window.confirm(`确认删除「${t.nickname}」并清空其全部关联数据（持仓、成交、出入金、动态与告警）吗？`)) {
+      unfollowTrader.mutate(t.id);
+    }
+  };
 
   const activeCount = traders.filter((t) => !t.paused).length;
   const staleCount = traders.filter((t) => t.sync_status === 'stale').length;
@@ -99,6 +132,14 @@ export function WatchlistPage() {
       </div>
 
       {/* 4 KPI Strip */}
+      {deleteError ? (
+        <div className="rounded-[10px] bg-[#FAEAEA] border border-[#EFC6C6] px-4 py-2.5 text-[13px] text-[#C64545] flex items-center justify-between gap-2">
+          <span>删除失败：{deleteError}</span>
+          <button type="button" onClick={() => setDeleteError(null)} className="text-[12px] underline cursor-pointer">
+            关闭
+          </button>
+        </div>
+      ) : null}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
           label="监控中组合"
@@ -151,9 +192,11 @@ export function WatchlistPage() {
                 <TraderCard
                   key={t.id}
                   trader={t}
+                  deleting={unfollowTrader.isPending}
                   onTogglePause={() => updateTrader.mutate({ id: t.id, patch: { paused: !t.paused } })}
                   onToggleMute={() => updateTrader.mutate({ id: t.id, patch: { muted: !t.muted } })}
                   onRefresh={() => refreshTrader.mutate(t.id)}
+                  onDelete={() => handleDelete(t)}
                 />
               ))}
             </div>
@@ -287,6 +330,16 @@ export function WatchlistPage() {
                                 >
                                   {t.paused ? <Play className="h-3.5 w-3.5" strokeWidth={1.5} /> : <Pause className="h-3.5 w-3.5" strokeWidth={1.5} />}
                                 </button>
+                                <button
+                                  type="button"
+                                  disabled={unfollowTrader.isPending}
+                                  onClick={() => handleDelete(t)}
+                                  title="删除关注及关联数据"
+                                  aria-label={`删除 ${t.nickname}`}
+                                  className="p-1.5 rounded-[6px] text-[#8E8B82] hover:bg-[#FAEAEA] hover:text-[#C64545] disabled:opacity-50 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                                </button>
                               </div>
                             </td>
                           </tr>
@@ -303,9 +356,11 @@ export function WatchlistPage() {
                   <TraderCard
                     key={t.id}
                     trader={t}
+                    deleting={unfollowTrader.isPending}
                     onTogglePause={() => updateTrader.mutate({ id: t.id, patch: { paused: !t.paused } })}
                     onToggleMute={() => updateTrader.mutate({ id: t.id, patch: { muted: !t.muted } })}
                     onRefresh={() => refreshTrader.mutate(t.id)}
+                    onDelete={() => handleDelete(t)}
                   />
                 ))}
               </div>
@@ -343,14 +398,18 @@ export function WatchlistPage() {
 
 function TraderCard({
   trader: t,
+  deleting,
   onTogglePause,
   onToggleMute,
   onRefresh,
+  onDelete,
 }: {
   trader: TraderSummary;
+  deleting: boolean;
   onTogglePause: () => void;
   onToggleMute: () => void;
   onRefresh: () => void;
+  onDelete: () => void;
 }) {
   const isStale = t.sync_status === 'stale';
   const isPaused = t.sync_status === 'paused';
@@ -381,6 +440,16 @@ function TraderCard({
           </button>
           <button type="button" onClick={onTogglePause} className="p-2 rounded-[8px] border border-[#E6DFD8] text-[#6C6A64] cursor-pointer">
             {t.paused ? <Play className="h-3.5 w-3.5" strokeWidth={1.5} /> : <Pause className="h-3.5 w-3.5" strokeWidth={1.5} />}
+          </button>
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={onDelete}
+            title="删除关注及关联数据"
+            aria-label={`删除 ${t.nickname}`}
+            className="p-2 rounded-[8px] border border-[#EFC6C6] text-[#C64545] hover:bg-[#FAEAEA] disabled:opacity-50 cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
           </button>
         </div>
       </div>

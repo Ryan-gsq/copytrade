@@ -529,7 +529,6 @@ def aggregate_entry_hours(closed: list[ClosedPositionRow], *, tz_name: str | Non
         "weekend_count": weekend_count,
         "weekday_pct": d_str(weekday_pct, 1) or "0",
         "weekend_pct": d_str(HUNDRED - weekday_pct, 1) if total > 0 else "0",
-        "sessions": [],
     }
 
 

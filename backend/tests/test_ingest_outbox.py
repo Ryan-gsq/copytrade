@@ -8,7 +8,6 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.adapters.base import DeliveryResult, PermanentDeliveryError, TransientDeliveryError
 from app.config import Settings
 from app.db import now_ms
 from app.domain.formatter import format_telegram_message, format_webpush_payload
@@ -21,9 +20,11 @@ from app.models import (
     NotificationTarget,
     OutboxTask,
     RiskHistory,
+    RiskState,
     Trader,
     TransferRecord,
 )
+from app.ports.channel import DeliveryResult, PermanentDeliveryError, TransientDeliveryError
 from app.services.ingest import flush_due_merge_windows, ingest_position_snapshot, ingest_transfers
 from app.services.outbox import OutboxDispatcher
 from app.services.presenter import feed_event_to_out, portfolio_positions
@@ -109,13 +110,32 @@ def test_event_decimals_are_bounded_without_rounding_position_data(session_facto
         old.summary = "0 -> 0.12345678 · 均价 148.6900722166666666666 · 全仓预估强平 0.00001234"
         expected = "0 -> 0.1235 · 均价 148.6901 · 全仓预估强平 <0.0001"
         assert feed_event_to_out(old, []).summary == expected
-        args = dict(
-            event_id=old.id, trader_name=old.trader_name, title=old.title, summary=old.summary,
-            primary_topic="position", has_risk=False, risk_reason=None,
+        telegram = format_telegram_message(
+            event_id=old.id,
+            trader_name=old.trader_name,
+            title=old.title,
+            summary=old.summary,
+            primary_topic="position",
+            has_risk=False,
+            risk_reason=None,
+            payload={"symbol": old.symbol, "qty_before": "0", "qty_after": "0.12345678"},
         )
-        telegram = format_telegram_message(**args, payload={"symbol": old.symbol, "qty_before": "0", "qty_after": "0.12345678"})
         assert expected in telegram and "0.12345678" not in telegram
-        assert json.loads(format_webpush_payload(**args, trader_id=tid))["body"] == expected
+        assert (
+            json.loads(
+                format_webpush_payload(
+                    event_id=old.id,
+                    trader_id=tid,
+                    trader_name=old.trader_name,
+                    title=old.title,
+                    summary=old.summary,
+                    primary_topic="position",
+                    has_risk=False,
+                    risk_reason=None,
+                )
+            )["body"]
+            == expected
+        )
 
 
 def test_equity_and_open_notional_use_margin_balance_once(session_factory: sessionmaker[Session]) -> None:
@@ -140,13 +160,33 @@ def test_equity_and_open_notional_use_margin_balance_once(session_factory: sessi
         assert payload["liquidation_price"] == "41206.0301507538"
         assert payload["liquidation_distance_pct"] == "19.2"
         risk = s.scalar(select(FeedEvent).where(FeedEvent.action == "RISK_BREACH"))
-        assert risk and "BTCUSDT" in risk.summary and "全仓预估强平" in risk.summary
-        args = dict(
-            event_id=event.id, trader_name=event.trader_name, title=event.title, summary=event.summary,
-            primary_topic=event.primary_topic, has_risk=False, risk_reason=None,
+        assert risk is not None
+        assert "BTCUSDT" in risk.summary and "全仓预估强平" in risk.summary
+        # Non-loss risk metrics (e.g. nominal_leverage) must NOT use the open-position loss prefix
+        assert risk.summary.startswith("当前 5.1x，已越过触发线")
+        assert "当前持仓浮亏占账户" not in risk.summary
+        telegram = format_telegram_message(
+            event_id=event.id,
+            trader_name=event.trader_name,
+            title=event.title,
+            summary=event.summary,
+            primary_topic=event.primary_topic,
+            has_risk=False,
+            risk_reason=None,
+            payload=payload,
         )
-        telegram = format_telegram_message(**args, payload=payload)
-        push = json.loads(format_webpush_payload(**args, trader_id=tid))
+        push = json.loads(
+            format_webpush_payload(
+                event_id=event.id,
+                trader_id=tid,
+                trader_name=event.trader_name,
+                title=event.title,
+                summary=event.summary,
+                primary_topic=event.primary_topic,
+                has_risk=False,
+                risk_reason=None,
+            )
+        )
         for body in (telegram, push["body"]):
             assert "500%" in body and "19.2%" in body and "盈亏占账户 10%" in body
         equity, live = portfolio_positions(s, trader, {"BTCUSDT": "52000"})
@@ -171,9 +211,30 @@ def test_open_position_loss_alert_uses_current_unrealized_pnl(session_factory: s
         assert breach is not None
         assert "当前持仓浮亏占账户 110%" in breach.summary
         assert "当前持仓合计浮盈亏 -11000 USDT" in breach.summary
-        assert "当前持仓浮亏超限" in breach.risk_reason
+        assert breach.risk_reason is not None and "当前持仓浮亏超限" in breach.risk_reason
         assert json.loads(breach.payload_json)["metric"] == "open_position_loss_pct"
 
+        # Near-wipeout (equity <= 0 while still losing) must NOT emit a bogus RECOVERED
+        trader = s.get(Trader, tid)
+        assert trader is not None
+        trader.margin_balance = "0"
+        trader.estimated_balance = "0"
+        s.commit()
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            one_way_symbols=set(),
+            at_ms=12_500,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal(1), Decimal(50000), Decimal(39000))],
+        )
+        state_at_zero = s.scalar(
+            select(RiskState).where(RiskState.trader_id == tid, RiskState.rule_id == "rule:open_position_loss_pct")
+        )
+        assert state_at_zero is not None and state_at_zero.triggered is True
+
+        trader.margin_balance = "10000"
+        trader.estimated_balance = "10000"
+        s.commit()
         ingest_position_snapshot(
             s,
             trader_id=tid,
@@ -184,6 +245,83 @@ def test_open_position_loss_alert_uses_current_unrealized_pnl(session_factory: s
         history = list(s.scalars(select(RiskHistory).order_by(RiskHistory.id)).all())
         assert history[-1].metric == "open_position_loss_pct"
         assert history[-1].transition == "RECOVERED"
+
+
+def test_hidden_ghost_position_reconciles_on_closing_fill_or_confirmed_close(
+    session_factory: sessionmaker[Session],
+) -> None:
+    tid = _setup_trader_and_targets(session_factory)
+    with session_factory() as s:
+        s.add(MaintenanceSchedule(
+            symbol="BTCUSDT", tiers_json='[["0","10000000","0.005","0"]]', fetched_at_ms=now_ms(),
+        ))
+        s.commit()
+        # Case 1: imprecise baseline (60 SOXL) + closing fill (SELL 80) -> full replay trusts 0
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[
+                PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("60"), Decimal("40"), Decimal("40"), is_estimated=True, opened_at_ms=10_000),
+                PositionSnapshotItem("BTCUSDT", "LONG", Decimal("1"), Decimal("50000"), Decimal("50000"), is_estimated=True, opened_at_ms=10_000),
+            ],
+            one_way_symbols={"SOXLUSDT", "BTCUSDT"},
+            at_ms=11_000,
+            historical=True,
+            replay_orders=[],
+            evaluate_risk=True,
+        )
+        closing_fill = {
+            "id": 10,
+            "symbol": "SOXLUSDT",
+            "side": "SELL",
+            "position_side": "BOTH",
+            "executed_qty": "80",
+            "avg_price": "41",
+            "realized_pnl": "80",
+            "order_update_time_ms": 12_000,
+        }
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("BTCUSDT", "LONG", Decimal("1"), Decimal("50000"), Decimal("50000"), is_estimated=True, opened_at_ms=10_000)],
+            one_way_symbols={"BTCUSDT"},
+            at_ms=12_000,
+            historical=False,
+            replay_orders=[closing_fill],
+            evaluate_risk=True,
+        )
+        # Ghost SOXLUSDT is deleted, BTCUSDT keeps liquidation price and risk stays enabled
+        remaining = list(s.scalars(select(ActivePosition).where(ActivePosition.trader_id == tid)).all())
+        assert [p.symbol for p in remaining] == ["BTCUSDT"]
+        trader = s.get(Trader, tid)
+        assert trader is not None
+        _, valued = portfolio_positions(s, trader)
+        assert valued[0].liquidation_price is not None
+
+        # Case 2: confirmed ClosedPosition heals a missing active row even with no new fill
+        s.add(
+            ClosedPosition(
+                trader_id=tid,
+                lifecycle_id="bn:btc-closed:0",
+                symbol="BTCUSDT",
+                position_side="LONG",
+                opened_at_ms=10_000,
+                closed_at_ms=13_000,
+                source="binance",
+            )
+        )
+        s.commit()
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[],
+            one_way_symbols=set(),
+            at_ms=13_500,
+            historical=False,
+            replay_orders=[closing_fill],
+            evaluate_risk=True,
+        )
+        assert s.scalars(select(ActivePosition).where(ActivePosition.trader_id == tid)).all() == []
 
 
 def test_historical_entry_uses_explicit_fallback(session_factory: sessionmaker[Session]) -> None:

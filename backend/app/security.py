@@ -21,10 +21,6 @@ class InvalidEncryptionKey(CredentialError):
     """Raised when ciphertext exists in storage but cannot be decrypted or paired."""
 
 
-class MissingCredential(CredentialError):
-    """Raised when a required credential is absent and cannot be auto-created."""
-
-
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}"), "bot<REDACTED>"),
     (re.compile(r"(?i)(authorization|cookie|set-cookie|ct_session)\s*[:=]\s*[^\s,;]+"), r"\1=<REDACTED>"),

@@ -79,11 +79,13 @@ export function SettingsPage() {
     mutationFn: ({ id, body }: { id: string; body: Parameters<typeof api.updateTarget>[1] }) =>
       api.updateTarget(id, body),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['targets'] }),
+    onError: (e) => flash(e instanceof Error ? e.message : '更新推送目标失败', true),
   });
 
   const deleteTarget = useMutation({
     mutationFn: api.deleteTarget,
     onSuccess: () => qc.invalidateQueries({ queryKey: ['targets'] }),
+    onError: (e) => flash(e instanceof Error ? e.message : '删除推送目标失败', true),
   });
 
   const testTarget = useMutation({
@@ -102,11 +104,13 @@ export function SettingsPage() {
       void qc.invalidateQueries({ queryKey: ['rules'] });
       flash('风险规则已更新（版本号已递增）');
     },
+    onError: (e) => flash(e instanceof Error ? e.message : '更新风险规则失败', true),
   });
 
   const updateQuiet = useMutation({
     mutationFn: api.updateQuietHours,
     onSuccess: () => qc.invalidateQueries({ queryKey: ['quiet-hours'] }),
+    onError: (e) => flash(e instanceof Error ? e.message : '更新免打扰设置失败', true),
   });
 
   const createProxy = useMutation({
@@ -145,6 +149,7 @@ export function SettingsPage() {
   const testProxy = useMutation({
     mutationFn: api.testProxy,
     onSuccess: () => qc.invalidateQueries({ queryKey: ['proxies'] }),
+    onError: (e) => flash(e instanceof Error ? e.message : '代理测速失败', true),
   });
 
   const deleteProxy = useMutation({
@@ -159,6 +164,7 @@ export function SettingsPage() {
       void qc.invalidateQueries({ queryKey: ['health'] });
       flash('已重新入队待发任务');
     },
+    onError: (e) => flash(e instanceof Error ? e.message : '重试失败', true),
   });
 
   const changePw = useMutation({
@@ -404,7 +410,7 @@ export function SettingsPage() {
           </div>
           <div className="divide-y divide-[#EBE6DF]">
             {rules.map((r) => (
-              <RuleRow key={r.id} rule={r} onSave={(body) => updateRule.mutate({ id: r.id, body })} />
+              <RuleRow key={`${r.id}:${r.version}`} rule={r} onSave={(body) => updateRule.mutate({ id: r.id, body })} />
             ))}
           </div>
         </section>

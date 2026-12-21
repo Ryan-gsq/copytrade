@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, ChevronDown, ChevronUp, Plus, Search } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Plus, Search, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import { Sparkline } from '../components/charts/Sparkline';
 import { fmtPct, fmtUsd, fmtUtc8, pnlColor, toNum } from '../lib/format';
@@ -15,7 +15,9 @@ export function DiscoverPage() {
   const [sort, setSort] = useState('ROI');
   const [portfolioType, setPortfolioType] = useState('ALL');
   const [hideFull, setHideFull] = useState(false);
+  const [searchProxyId, setSearchProxyId] = useState('');
   const [selectedPid, setSelectedPid] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Advanced follow settings
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -29,7 +31,7 @@ export function DiscoverPage() {
   });
 
   const { data: search, isLoading, error } = useQuery({
-    queryKey: ['discover', { query, timeRange, sort, portfolioType, hideFull }],
+    queryKey: ['discover', { query, timeRange, sort, portfolioType, hideFull, searchProxyId }],
     queryFn: () =>
       api.searchDiscover({
         q: query,
@@ -37,6 +39,7 @@ export function DiscoverPage() {
         sort,
         portfolio_type: portfolioType,
         hide_full: hideFull,
+        proxy_id: searchProxyId || undefined,
       }),
     retry: false,
   });
@@ -44,8 +47,8 @@ export function DiscoverPage() {
   const activePid = selectedPid ?? search?.items?.[0]?.portfolio_id ?? null;
 
   const { data: preview, isLoading: previewLoading } = useQuery({
-    queryKey: ['discover-preview', activePid],
-    queryFn: () => api.previewDiscover(activePid!),
+    queryKey: ['discover-preview', activePid, searchProxyId],
+    queryFn: () => api.previewDiscover(activePid!, searchProxyId || undefined),
     enabled: Boolean(activePid),
     retry: false,
   });
@@ -59,11 +62,39 @@ export function DiscoverPage() {
         primary_proxy_id: primaryProxyId,
       }),
     onSuccess: (created) => {
+      setActionError(null);
       void qc.invalidateQueries({ queryKey: ['traders'] });
       void qc.invalidateQueries({ queryKey: ['discover'] });
       void qc.invalidateQueries({ queryKey: ['discover-preview', created.portfolio_id] });
       navigate(`/traders/${encodeURIComponent(created.id)}`);
     },
+    onError: (err) => setActionError(err instanceof Error ? err.message : '关注失败'),
+  });
+
+  const unfollow = useMutation({
+    mutationFn: (pid: string) => api.unfollowTrader(`binance:${pid}`),
+    onSuccess: (_res, pid) => {
+      setActionError(null);
+      const id = `binance:${pid}`;
+      for (const prefix of [
+        'trader',
+        'trader-equity',
+        'trader-analytics',
+        'trader-transfers',
+        'trader-orders',
+        'trader-closed-positions',
+        'trader-risk-history',
+        'trader-matrix',
+        'trader-rules',
+      ]) {
+        qc.removeQueries({ queryKey: [prefix, id] });
+      }
+      void qc.invalidateQueries({ queryKey: ['traders'] });
+      void qc.invalidateQueries({ queryKey: ['feed'] });
+      void qc.invalidateQueries({ queryKey: ['discover'] });
+      void qc.invalidateQueries({ queryKey: ['discover-preview', pid] });
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : '删除失败'),
   });
 
   const onSubmit = (e: FormEvent) => {
@@ -109,6 +140,19 @@ export function DiscoverPage() {
           <option value="PUBLIC">公开带单</option>
           <option value="SIGNAL">SIGNAL 信号</option>
         </select>
+        {proxies.length > 1 ? (
+          <select
+            value={searchProxyId}
+            onChange={(e) => setSearchProxyId(e.target.value)}
+            className="input-warm text-[12.5px]"
+            title="查询代理线路"
+          >
+            <option value="">自动线路</option>
+            {proxies.map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+        ) : null}
         <label className="inline-flex items-center gap-1.5 text-[12.5px] text-[#3D3D3A] px-2 cursor-pointer">
           <input type="checkbox" checked={hideFull} onChange={(e) => setHideFull(e.target.checked)} className="accent-[#CC785C]" />
           隐藏满员
@@ -336,14 +380,35 @@ export function DiscoverPage() {
                 ) : null}
               </div>
 
+              {actionError ? (
+                <div className="rounded-[8px] bg-[#FAEAEA] border border-[#EFC6C6] px-3 py-2 text-[12px] text-[#C64545]">
+                  {actionError}
+                </div>
+              ) : null}
+
               {preview.candidate.already_followed ? (
-                <Link
-                  to={`/traders/${encodeURIComponent(`binance:${preview.candidate.portfolio_id}`)}`}
-                  className="btn-secondary w-full h-[40px]"
-                >
-                  <Check className="h-4 w-4 text-[#228B67]" strokeWidth={1.8} />
-                  已关注，查看详情
-                </Link>
+                <div className="flex items-center gap-2">
+                  <Link
+                    to={`/traders/${encodeURIComponent(`binance:${preview.candidate.portfolio_id}`)}`}
+                    className="btn-secondary flex-1 h-[40px]"
+                  >
+                    <Check className="h-4 w-4 text-[#228B67]" strokeWidth={1.8} />
+                    已关注，查看详情
+                  </Link>
+                  <button
+                    type="button"
+                    disabled={unfollow.isPending}
+                    onClick={() => {
+                      if (window.confirm(`确认删除「${preview.candidate.nickname}」并清空其全部关联数据吗？`)) {
+                        unfollow.mutate(preview.candidate.portfolio_id);
+                      }
+                    }}
+                    className="btn-secondary h-[40px] px-3.5 text-[#C64545] border-[#EFC6C6] hover:bg-[#FAEAEA] disabled:opacity-50"
+                  >
+                    <Trash2 className="h-4 w-4" strokeWidth={1.6} />
+                    {unfollow.isPending ? '删除中...' : '删除'}
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"

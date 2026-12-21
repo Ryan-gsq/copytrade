@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from ..domain.analytics import (
@@ -22,6 +23,7 @@ from ..models import (
     NotificationTarget,
     OrderRecord,
     OutboxTask,
+    ProjectionHead,
     ProxyNode,
     RiskHistory,
     RiskRule,
@@ -284,20 +286,71 @@ def build_trader_summary(
     )
 
 
+def load_transfer_summary_rows(
+    session: Session,
+    trader_ids: list[str],
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> dict[str, list[TransferSummaryRow]]:
+    """Load transfer summary rows joined with the active `transfer_context` projection."""
+    if not trader_ids:
+        return {}
+    stmt = (
+        select(
+            TransferRecord.trader_id,
+            TransferRecord.occurred_at_ms,
+            TransferRecord.direction,
+            TransferRecord.trans_type,
+            TransferRecord.amount,
+            TransferRecord.floating_pnl_at_time,
+            TransferRecord.in_position_flag,
+            TransferContextProjection.run_id,
+            TransferContextProjection.floating_pnl_at_time.label("ctx_fpnl"),
+            TransferContextProjection.in_position_flag.label("ctx_in_pos"),
+        )
+        .outerjoin(
+            ProjectionHead,
+            and_(
+                ProjectionHead.trader_id == TransferRecord.trader_id,
+                ProjectionHead.name == "transfer_context",
+            ),
+        )
+        .outerjoin(
+            TransferContextProjection,
+            and_(
+                TransferContextProjection.run_id == ProjectionHead.active_run_id,
+                TransferContextProjection.transfer_id == TransferRecord.id,
+            ),
+        )
+        .where(TransferRecord.trader_id.in_(trader_ids))
+    )
+    if start_ms is not None:
+        stmt = stmt.where(TransferRecord.occurred_at_ms >= start_ms)
+    if end_ms is not None:
+        stmt = stmt.where(TransferRecord.occurred_at_ms < end_ms)
+
+    grouped: dict[str, list[TransferSummaryRow]] = defaultdict(list)
+    for r in session.execute(stmt).all():
+        has_ctx = r.run_id is not None
+        fpnl_raw = r.ctx_fpnl if has_ctx else r.floating_pnl_at_time
+        in_pos = bool(r.ctx_in_pos) if has_ctx else bool(r.in_position_flag)
+        grouped[r.trader_id].append(
+            TransferSummaryRow(
+                occurred_at_ms=r.occurred_at_ms,
+                direction=r.direction,
+                trans_type=r.trans_type,
+                amount=to_decimal(r.amount),
+                floating_pnl=to_decimal(fpnl_raw) if fpnl_raw is not None else None,
+                in_position=in_pos,
+            )
+        )
+    return grouped
+
+
 def trader_to_summary(session: Session, t: Trader) -> TraderSummaryOut:
     positions = list(session.scalars(select(ActivePosition).where(ActivePosition.trader_id == t.id)).all())
-    transfers = list(session.scalars(select(TransferRecord).where(TransferRecord.trader_id == t.id)).all())
-    t_rows = [
-        TransferSummaryRow(
-            occurred_at_ms=tr.occurred_at_ms,
-            direction=tr.direction,
-            trans_type=tr.trans_type,
-            amount=to_decimal(tr.amount),
-            floating_pnl=to_decimal(tr.floating_pnl_at_time) if tr.floating_pnl_at_time is not None else None,
-            in_position=tr.in_position_flag,
-        )
-        for tr in transfers
-    ]
+    t_rows = load_transfer_summary_rows(session, [t.id]).get(t.id, [])
     latest_ev = session.scalar(
         select(FeedEvent).where(FeedEvent.trader_id == t.id).order_by(FeedEvent.occurred_at_ms.desc(), FeedEvent.seq.desc()).limit(1)
     )

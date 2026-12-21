@@ -127,25 +127,6 @@ class Trader(Base):
     __table_args__ = (UniqueConstraint("exchange", "portfolio_id", name="uq_trader_exchange_portfolio"),)
 
 
-class Observation(Base):
-    __tablename__ = "observations"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    trader_id: Mapped[str] = mapped_column(String(64), ForeignKey("traders.id", ondelete="CASCADE"), nullable=False)
-    stream: Mapped[str] = mapped_column(String(32), nullable=False)  # position, order, transfer, metric, closed_position
-    source_id: Mapped[str] = mapped_column(String(255), nullable=False)
-    source_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    collected_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    historical: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    quality: Mapped[str] = mapped_column(String(24), nullable=False, default="trusted")
-    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
-
-    __table_args__ = (
-        UniqueConstraint("trader_id", "stream", "source_id", name="uq_obs_dedup"),
-        Index("ix_obs_trader_stream_time", "trader_id", "stream", "source_at_ms"),
-    )
-
-
 class MaintenanceSchedule(Base):
     __tablename__ = "maintenance_schedules"
 
@@ -287,25 +268,6 @@ class DailyEquityCashflow(Base):
     __table_args__ = (
         UniqueConstraint("trader_id", "date_utc", name="uq_daily_eq_trader_date"),
         Index("ix_daily_eq_trader", "trader_id", "date_utc"),
-    )
-
-
-class CopyistSnapshot(Base):
-    __tablename__ = "copyist_snapshots"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    trader_id: Mapped[str] = mapped_column(String(64), ForeignKey("traders.id", ondelete="CASCADE"), nullable=False)
-    captured_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    copy_portfolio_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    nickname: Mapped[str] = mapped_column(String(255), nullable=False)
-    margin_balance: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    total_pnl: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    total_roi_pct: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    entry_time_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-
-    __table_args__ = (
-        UniqueConstraint("trader_id", "captured_at_ms", "copy_portfolio_id", name="uq_copier_snap"),
-        Index("ix_copier_snap_trader_time", "trader_id", "captured_at_ms"),
     )
 
 

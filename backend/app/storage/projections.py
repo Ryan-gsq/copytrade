@@ -177,15 +177,6 @@ def publish_projection_run(
     return True
 
 
-def fail_projection_run(session: Session, run_id: int, *, error_code: str) -> None:
-    run = session.get(ProjectionRun, run_id)
-    if run is None:
-        return
-    run.status = "failed"
-    run.finished_at_ms = _now_ms()
-    run.error_code = error_code[:64]
-
-
 def active_transfer_contexts(session: Session, trader_id: str) -> dict[int, TransferContextProjection]:
     head = session.get(ProjectionHead, (trader_id, "transfer_context"))
     if head is None or head.active_run_id is None:
@@ -193,25 +184,6 @@ def active_transfer_contexts(session: Session, trader_id: str) -> dict[int, Tran
     rows = list(
         session.scalars(
             select(TransferContextProjection).where(TransferContextProjection.run_id == head.active_run_id)
-        ).all()
-    )
-    return {r.transfer_id: r for r in rows}
-
-
-def batch_active_transfer_contexts(
-    session: Session, trader_ids: list[str]
-) -> dict[int, TransferContextProjection]:
-    """Load active transfer context rows for multiple traders in a single JOIN SELECT."""
-    if not trader_ids:
-        return {}
-    rows = list(
-        session.scalars(
-            select(TransferContextProjection)
-            .join(ProjectionHead, ProjectionHead.active_run_id == TransferContextProjection.run_id)
-            .where(
-                ProjectionHead.trader_id.in_(trader_ids),
-                ProjectionHead.name == "transfer_context",
-            )
         ).all()
     )
     return {r.transfer_id: r for r in rows}

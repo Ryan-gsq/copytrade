@@ -292,7 +292,6 @@ export interface AnalyticsData {
     weekend_count: number;
     weekday_pct: string;
     weekend_pct: string;
-    sessions: Array<{ label: string; start_hour: number; end_hour: number }>;
   };
 }
 

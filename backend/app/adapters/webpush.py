@@ -7,7 +7,7 @@ from py_vapid import Vapid
 from pywebpush import WebPushException, webpush
 
 from ..domain.formatter import format_webpush_payload
-from .base import DeliveryResult, PermanentDeliveryError, TransientDeliveryError
+from ..ports.channel import DeliveryResult, PermanentDeliveryError, TransientDeliveryError
 
 logger = logging.getLogger(__name__)
 
@@ -32,11 +32,6 @@ class WebPushAdapter:
         self._private_key = vapid_private_key.strip()
         self._subject = vapid_subject.strip() or "mailto:admin@copytrade.local"
         self._vapid: Vapid | None = None
-
-    def update_keys(self, *, vapid_private_key: str, vapid_subject: str) -> None:
-        self._private_key = vapid_private_key.strip()
-        self._subject = vapid_subject.strip() or "mailto:admin@copytrade.local"
-        self._vapid = None
 
     def _get_vapid(self) -> Vapid:
         if self._vapid is None:

@@ -11,7 +11,7 @@ from ..adapters.telegram import TelegramAdapter
 from ..adapters.webpush import WebPushAdapter
 from ..config import Settings
 from ..db import check_db_ok, immediate_transaction, now_ms
-from ..domain.types import ms_to_iso, to_decimal
+from ..domain.types import ms_to_iso
 from ..models import (
     AdminSession,
     AppSetting,
@@ -41,7 +41,7 @@ from ..schemas import (
 )
 from ..security import InvalidEncryptionKey, decrypt_secret, encrypt_secret, sanitize_log_text
 from ..services.credentials import get_vapid_keys
-from ..services.policies import QUIET_HOURS_KEY, get_quiet_hours_dict
+from ..services.policies import QUIET_HOURS_KEY, get_quiet_hours_dict, parse_rule_thresholds
 from ..services.presenter import delivery_to_out, proxy_to_out, rule_to_out, target_to_out
 from ..services.proxy import build_proxy_url, parse_proxy_batch, record_proxy_failure, record_proxy_success
 from .deps import get_app_settings, get_binance, get_db, require_admin
@@ -388,13 +388,17 @@ def update_global_rule(
     if rule is None:
         raise HTTPException(status_code=404, detail="未找到该风险规则")
     with immediate_transaction(session):
-        next_trig = to_decimal(body.trigger_value) if body.trigger_value is not None else to_decimal(rule.trigger_value)
-        next_rec = to_decimal(body.recover_value) if body.recover_value is not None else to_decimal(rule.recover_value)
-        if rule.metric in {"nominal_leverage", "concentration_pct", "open_position_loss_pct"}:
-            if rule.comparator == "gte" and next_rec > next_trig:
-                raise HTTPException(status_code=400, detail="恢复线不能高于触发线")
-            if rule.comparator == "lte" and next_rec < next_trig:
-                raise HTTPException(status_code=400, detail="恢复线不能低于触发线")
+        try:
+            next_trig, next_rec = parse_rule_thresholds(
+                metric=rule.metric,
+                comparator=rule.comparator,
+                current_trigger=rule.trigger_value,
+                current_recover=rule.recover_value,
+                trigger_value=body.trigger_value,
+                recover_value=body.recover_value,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if body.trigger_value is not None:
             rule.trigger_value = str(next_trig)
         if body.recover_value is not None:

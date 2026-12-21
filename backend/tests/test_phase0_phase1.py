@@ -37,7 +37,7 @@ from app.models import (
     TransferRecord,
 )
 from app.ports.channel import DeliveryResult
-from app.ports.exchange import ExchangeCapabilities, SourceUnavailableError
+from app.ports.exchange import SourceUnavailableError
 from app.queries.analytics import get_trader_analytics
 from app.queries.traders import get_transfers_with_context, list_trader_summaries
 from app.security import InvalidEncryptionKey, encrypt_secret, hash_password
@@ -354,8 +354,8 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
     empty_eng = create_db_engine(Settings(database_path=str(tmp_path / "empty.sqlite3"), secret_key="k"))
     try:
         r = adopt_and_upgrade(empty_eng)
-        assert r.current_revision == "0006_open_position_loss_rule"
-        assert r.table_count == 27
+        assert r.current_revision == "0007_audit_cleanup"
+        assert r.table_count == 25
         ok, fk = run_sqlite_integrity_check(empty_eng)
         assert ok and fk == 0
         with empty_eng.connect() as conn:
@@ -363,7 +363,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
             assert diffs == [], f"Unexpected Alembic diffs: {diffs}"
         # Idempotent double upgrade
         r2 = adopt_and_upgrade(empty_eng)
-        assert r2.stamped_revision is None and r2.current_revision == "0006_open_position_loss_rule"
+        assert r2.stamped_revision is None and r2.current_revision == "0007_audit_cleanup"
     finally:
         empty_eng.dispose()
 
@@ -379,7 +379,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
                 conn.commit()
             rep = adopt_and_upgrade(b_eng)
             assert rep.stamped_revision == baseline
-            assert rep.current_revision == "0006_open_position_loss_rule"
+            assert rep.current_revision == "0007_audit_cleanup"
         finally:
             b_eng.dispose()
 
@@ -397,7 +397,6 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
 
 class _StubExchange:
     name = "binance"
-    capabilities = ExchangeCapabilities()
 
     def parse_portfolio(self, raw: str) -> PortfolioKey | None:
         return PortfolioKey("binance", raw) if raw.isdigit() else None
@@ -736,9 +735,11 @@ def test_mfe_mae_independent_monotonic_on_partial_close() -> None:
     assert mfe_v == Decimal("5000")
 
 
-def test_webpush_pem_vapid_signing() -> None:
+def test_webpush_pem_vapid_signing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import base64
     import os
+
+    monkeypatch.chdir(tmp_path)
 
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec

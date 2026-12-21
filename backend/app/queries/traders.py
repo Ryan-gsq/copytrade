@@ -5,7 +5,6 @@ from collections import defaultdict
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from ..domain.analytics import TransferSummaryRow
 from ..domain.types import to_decimal
 from ..models import (
     ActivePosition,
@@ -18,7 +17,7 @@ from ..models import (
     TransferRecord,
 )
 from ..schemas import TraderSummaryOut, TransfersPageOut
-from ..services.presenter import build_trader_summary, transfer_to_out
+from ..services.presenter import build_trader_summary, load_transfer_summary_rows, transfer_to_out
 
 
 def list_trader_summaries(session: Session, *, sort: str = "risk") -> list[TraderSummaryOut]:
@@ -32,50 +31,7 @@ def list_trader_summaries(session: Session, *, sort: str = "risk") -> list[Trade
     for pos in session.scalars(select(ActivePosition).where(ActivePosition.trader_id.in_(tids))).all():
         pos_by_trader[pos.trader_id].append(pos)
 
-    tr_by_trader: dict[str, list[TransferSummaryRow]] = defaultdict(list)
-    tr_join = (
-        select(
-            TransferRecord.trader_id,
-            TransferRecord.occurred_at_ms,
-            TransferRecord.direction,
-            TransferRecord.trans_type,
-            TransferRecord.amount,
-            TransferRecord.floating_pnl_at_time,
-            TransferRecord.in_position_flag,
-            TransferContextProjection.run_id,
-            TransferContextProjection.floating_pnl_at_time.label("ctx_fpnl"),
-            TransferContextProjection.in_position_flag.label("ctx_in_pos"),
-        )
-        .outerjoin(
-            ProjectionHead,
-            and_(
-                ProjectionHead.trader_id == TransferRecord.trader_id,
-                ProjectionHead.name == "transfer_context",
-            ),
-        )
-        .outerjoin(
-            TransferContextProjection,
-            and_(
-                TransferContextProjection.run_id == ProjectionHead.active_run_id,
-                TransferContextProjection.transfer_id == TransferRecord.id,
-            ),
-        )
-        .where(TransferRecord.trader_id.in_(tids))
-    )
-    for row in session.execute(tr_join).all():
-        has_ctx = row.run_id is not None
-        fpnl_raw = row.ctx_fpnl if has_ctx else row.floating_pnl_at_time
-        in_pos = bool(row.ctx_in_pos) if has_ctx else bool(row.in_position_flag)
-        tr_by_trader[row.trader_id].append(
-            TransferSummaryRow(
-                occurred_at_ms=row.occurred_at_ms,
-                direction=row.direction,
-                trans_type=row.trans_type,
-                amount=to_decimal(row.amount),
-                floating_pnl=to_decimal(fpnl_raw) if fpnl_raw is not None else None,
-                in_position=in_pos,
-            )
-        )
+    tr_by_trader = load_transfer_summary_rows(session, tids)
 
     rn = (
         func.row_number()

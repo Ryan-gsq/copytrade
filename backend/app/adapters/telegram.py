@@ -3,7 +3,7 @@ from __future__ import annotations
 import httpx
 
 from ..domain.formatter import format_telegram_message
-from .base import DeliveryResult, PermanentDeliveryError, TransientDeliveryError
+from ..ports.channel import DeliveryResult, PermanentDeliveryError, TransientDeliveryError
 
 
 class TelegramAdapter:

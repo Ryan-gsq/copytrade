@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..domain.types import HysteresisRule, QuietHoursConfig, TargetSubscription, to_decimal
+from ..domain.types import ZERO, HysteresisRule, QuietHoursConfig, TargetSubscription, to_decimal
 from ..models import AppSetting, NotificationTarget, RiskRule, SubscriptionOverride
 
 DEFAULT_RISK_RULES: list[dict[str, object]] = [
@@ -75,6 +76,54 @@ DEFAULT_QUIET_HOURS: dict[str, object] = {
     "dnd_end_hhmm": "08:00",
     "allow_risk_breakthrough": True,
 }
+
+
+HYSTERESIS_METRICS = frozenset({"nominal_leverage", "concentration_pct", "open_position_loss_pct"})
+
+
+def _parse_strict_decimal(raw: str, *, allow_zero: bool, label: str) -> Decimal:
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"{label}不能为空")
+    try:
+        val = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(f"{label}必须是有效数字") from exc
+    if not val.is_finite():
+        raise ValueError(f"{label}必须是有限数字")
+    if allow_zero:
+        if val < ZERO:
+            raise ValueError(f"{label}不能小于 0")
+    elif val <= ZERO:
+        raise ValueError(f"{label}必须大于 0")
+    return val
+
+
+def parse_rule_thresholds(
+    *,
+    metric: str,
+    comparator: str,
+    current_trigger: str,
+    current_recover: str,
+    trigger_value: str | None,
+    recover_value: str | None,
+) -> tuple[Decimal, Decimal]:
+    next_trig = (
+        _parse_strict_decimal(trigger_value, allow_zero=False, label="触发线")
+        if trigger_value is not None
+        else to_decimal(current_trigger)
+    )
+    next_rec = (
+        _parse_strict_decimal(recover_value, allow_zero=True, label="恢复线")
+        if recover_value is not None
+        else to_decimal(current_recover)
+    )
+    if metric in HYSTERESIS_METRICS:
+        if comparator == "gte" and next_rec > next_trig:
+            raise ValueError("恢复线不能高于触发线")
+        if comparator == "lte" and next_rec < next_trig:
+            raise ValueError("恢复线不能低于触发线")
+    return next_trig, next_rec
 
 
 def get_quiet_hours_dict(session: Session) -> dict[str, object]:
