@@ -35,7 +35,7 @@ def changed_notional(delta: PositionDelta) -> Decimal | None:
     """Use added cost, not the new blended entry times the quantity added."""
     before = delta.qty_before * (delta.entry_price_before or ZERO)
     after = delta.qty_after * (delta.entry_price_after or ZERO)
-    if delta.action in (EventAction.OPEN, EventAction.REVERSE):
+    if delta.action == EventAction.OPEN:
         amount = after
     elif delta.action == EventAction.ADD:
         amount = after - before if before > ZERO else ZERO
@@ -256,7 +256,6 @@ def risk_fields(
     return {
         "entry_notional": d_str(notional, 2),
         "entry_notional_pct": d_str(percentage(notional, capital.principal), 2) if notional is not None else None,
-        "entry_pct_estimated": capital.estimated,
         "account_pnl_pct": d_str(percentage(pnl, capital.principal), 2),
         "liquidation_price": d_str(liquidation.price, 10),
         "liquidation_distance_pct": d_str(liquidation.distance_pct, 2),

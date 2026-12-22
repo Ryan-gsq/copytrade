@@ -33,7 +33,6 @@ def risk_summary(action: str, fields: dict[str, Any]) -> str:
     if fields.get("change_notional") is not None:
         labels: dict[str, str] = {
             EventAction.OPEN: "开仓名义",
-            EventAction.REVERSE: "反手新仓名义",
             EventAction.ADD: "本次加仓名义",
             EventAction.REDUCE: "本次减仓名义",
             EventAction.CLOSE: "平仓名义",
@@ -45,7 +44,7 @@ def risk_summary(action: str, fields: dict[str, Any]) -> str:
         if fields.get("change_notional_pct") is not None:
             change += f"（占本金 {fields['change_notional_pct']}%）"
         parts.append(change)
-    if fields.get("entry_notional_pct") is not None and action not in (EventAction.OPEN, EventAction.REVERSE):
+    if fields.get("entry_notional_pct") is not None and action != EventAction.OPEN:
         before = fields.get("before_entry_notional_pct")
         prefix = f"{before}% → " if before is not None else ""
         parts.append(f"持仓成本占本金 {prefix}{fields['entry_notional_pct']}%")
@@ -110,8 +109,8 @@ def format_telegram_message(
             else f" · {win} 秒" if isinstance(win, int) and win > 0 else ""
         )
         lines.append(f"窗口合并 {payload['merge_count']} 笔{win_txt}")
-    if payload.get("account_equity") is not None:
-        lines.append(f"参考权益 {payload['account_equity']} USDT")
+    if payload.get("estimated_balance") is not None:
+        lines.append(f"参考权益 {payload['estimated_balance']} USDT")
     elif payload.get("symbol"):
         side_cn = "多" if payload.get("position_side") == "LONG" else "空" if payload.get("position_side") == "SHORT" else ""
         qty_b = payload.get("qty_before")

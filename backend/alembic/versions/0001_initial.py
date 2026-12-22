@@ -1,4 +1,4 @@
-"""Initial unified trade-ledger schema (27 tables).
+"""Initial unified trade-ledger schema (26 tables).
 
 Revision ID: 0001_initial
 Revises:
@@ -113,11 +113,7 @@ def upgrade() -> None:
     sa.Column('current_copy_count', sa.Integer(), nullable=False),
     sa.Column('max_copy_count', sa.Integer(), nullable=False),
     sa.Column('total_copy_count', sa.Integer(), nullable=False),
-    sa.Column('pnl_7d', sa.String(length=48), nullable=False),
     sa.Column('pnl_30d', sa.String(length=48), nullable=False),
-    sa.Column('roi_30d', sa.String(length=48), nullable=False),
-    sa.Column('mdd_30d', sa.String(length=48), nullable=False),
-    sa.Column('win_rate_30d', sa.String(length=48), nullable=False),
     sa.Column('performance_json', sa.Text(), nullable=True),
     sa.Column('sync_status', sa.String(length=24), nullable=False),
     sa.Column('paused', sa.Boolean(), nullable=False),
@@ -134,7 +130,6 @@ def upgrade() -> None:
     sa.Column('last_trusted_at_ms', sa.Integer(), nullable=True),
     sa.Column('last_error', sa.String(length=512), nullable=True),
     sa.Column('last_event_at_ms', sa.Integer(), nullable=True),
-    sa.Column('last_order_cursor', sa.String(length=128), nullable=True),
     sa.Column('last_position_poll_ms', sa.Integer(), nullable=False),
     sa.Column('last_order_poll_ms', sa.Integer(), nullable=False),
     sa.Column('last_transfer_poll_ms', sa.Integer(), nullable=False),
@@ -496,18 +491,6 @@ def upgrade() -> None:
     sa.ForeignKeyConstraint(['active_run_id'], ['projection_runs.id'], ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('trader_id', 'name')
-    )
-    op.create_table('transfer_context',
-    sa.Column('run_id', sa.Integer(), nullable=False),
-    sa.Column('transfer_id', sa.Integer(), nullable=False),
-    sa.Column('floating_pnl_at_time', sa.String(length=48), nullable=True),
-    sa.Column('in_position_flag', sa.Boolean(), nullable=False),
-    sa.Column('context_tags_json', sa.Text(), nullable=False),
-    sa.Column('quality', sa.String(length=24), nullable=False),
-    sa.Column('evidence_json', sa.Text(), nullable=False),
-    sa.ForeignKeyConstraint(['run_id'], ['projection_runs.id'], ondelete='CASCADE'),
-    sa.ForeignKeyConstraint(['transfer_id'], ['transfer_records.id'], ondelete='CASCADE'),
-    sa.PrimaryKeyConstraint('run_id', 'transfer_id')
     )
 
 

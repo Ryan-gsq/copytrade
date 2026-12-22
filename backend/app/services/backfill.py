@@ -9,7 +9,7 @@ from collections import defaultdict
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from ..adapters.market_ws import MarkPriceCache
@@ -29,13 +29,11 @@ from ..models import (
     Position,
     ProjectionRun,
     Trader,
-    TransferContextProjection,
     TransferRecord,
 )
 from ..ports.exchange import ExchangeAdapter
 from ..storage.progress import advance_sync_state, get_backfill_cursor
 from ..storage.projections import (
-    active_transfer_contexts,
     get_projection_head,
     needs_rebuild,
     prune_old_runs,
@@ -63,9 +61,10 @@ def _inventory(
     covered = [p.lifecycle_id for p in positions if p.fill_pnl is not None]
     if not covered:
         return result
+    action_order = case((Operation.action == "OPEN", 0), (Operation.action == "CLOSE", 2), else_=1)
     for lifecycle, raw in session.execute(select(Operation.lifecycle_id, Operation.parts_json).where(
         Operation.trader_id == trader_id, Operation.lifecycle_id.in_(covered),
-    ).order_by(Operation.started_at_ms, Operation.ended_at_ms)):
+    ).order_by(Operation.started_at_ms, Operation.ended_at_ms, action_order, text("rowid"))):
         for part in json.loads(raw):
             result[lifecycle].append((part["time"], to_decimal(part["qty_after"]), to_decimal(part["entry_after"])))
     return result
@@ -449,7 +448,7 @@ class BackfillService:
         return changed
 
     async def backfill_transfer_context(self, trader_id: str, *, limit: int = 25, force: bool = False) -> int:
-        """Build versioned `transfer_context` projection via order replay + 1m klines and publish with CAS."""
+        """Backfill historical transfer floating PnL and context tags directly onto transfer_records."""
         if not force and now_ms() < self._transfer_cooldown_ms.get(trader_id, 0):
             return 0
 
@@ -461,7 +460,6 @@ class BackfillService:
             uw_rule = rules.get("underwater_deposit_pct")
             params_src = json.dumps(
                 {
-                    "start_time_ms": trader.start_time_ms,
                     "uw": (
                         {
                             "enabled": uw_rule.enabled,
@@ -478,6 +476,14 @@ class BackfillService:
             head = get_projection_head(session, trader_id, "transfer_context")
             input_rev = head.input_revision if head is not None else 0
             active_run = session.get(ProjectionRun, head.active_run_id) if (head and head.active_run_id) else None
+            q_meta: dict[str, Any] = {}
+            if active_run is not None:
+                try:
+                    loaded = json.loads(active_run.quality_json or "{}")
+                    if isinstance(loaded, dict):
+                        q_meta = loaded
+                except ValueError:
+                    q_meta = {}
             dirty = needs_rebuild(
                 session,
                 trader_id,
@@ -486,10 +492,6 @@ class BackfillService:
                 parameters_hash=params_hash,
             )
             if not dirty and active_run is not None:
-                try:
-                    q_meta = json.loads(active_run.quality_json or "{}")
-                except ValueError:
-                    q_meta = {}
                 total_tr = session.scalar(select(func.count(TransferRecord.id)).where(TransferRecord.trader_id == trader_id)) or 0
                 if q_meta.get("complete") is True and active_run.result_count == total_tr:
                     return 0
@@ -501,7 +503,6 @@ class BackfillService:
                     .order_by(TransferRecord.occurred_at_ms.asc(), TransferRecord.id.asc())
                 ).all()
             )
-            active_map = active_transfer_contexts(session, trader_id)
             same_base = (
                 active_run is not None
                 and active_run.status == "published"
@@ -509,7 +510,7 @@ class BackfillService:
                 and active_run.input_revision == input_rev
                 and active_run.parameters_hash == params_hash
             )
-            base_map = active_map if same_base else {}
+            done_ids: set[int] = {int(x) for x in (q_meta.get("done_ids") or [])} if same_base else set()
             if not all_transfers:
                 if dirty:
                     with immediate_transaction(session):
@@ -527,12 +528,12 @@ class BackfillService:
                                 run.id,
                                 expected_input_revision=input_rev,
                                 result_count=0,
-                                quality={"total": 0, "covered": 0, "complete": True},
+                                quality={"total": 0, "covered": 0, "done_ids": [], "complete": True},
                             )
                             prune_old_runs(session, trader_id, "transfer_context", keep=2)
                 return 0
 
-            missing = [tr for tr in all_transfers if tr.id not in base_map]
+            missing = [tr for tr in all_transfers if tr.id not in done_ids]
             if not dirty and not missing:
                 return 0
             pending = missing[: max(1, limit)]
@@ -579,9 +580,7 @@ class BackfillService:
                     "floating_pnl_at_time": "0",
                     "in_position_flag": False,
                     "context_tags": ["初始建仓资金"],
-                    "quality": "lead_invest",
                     "rule_version": None,
-                    "evidence": {"trans_type": "LEAD_INVEST"},
                 }
                 continue
 
@@ -590,36 +589,36 @@ class BackfillService:
             est_fpnl: Decimal | None = ZERO
             had_transient = False
             had_empty = False
-            used_replay_syms: list[str] = []
+            fetched_kline = False
             if in_pos:
-                total_fpnl = ZERO
-                all_priced = True
-                for position in overlapping:
-                    sym, side = position.symbol, position.position_side
-                    points = inventory.get(position.lifecycle_id, [])
-                    idx = bisect_right(points, t_ms, key=lambda point: point[0]) - 1
-                    if idx < 0:
-                        all_priced = False
-                        continue
-                    _, qty, entry = points[idx]
-                    if entry <= ZERO or qty <= ZERO:
-                        all_priced = False
-                        continue
-                    used_replay_syms.append(sym)
-                    px_res = await _price_at(sym, t_ms)
-                    if isinstance(px_res, str):
-                        all_priced = False
-                        if px_res == "transient":
-                            had_transient = True
-                        else:
-                            had_empty = True
-                        continue
-                    diff = (px_res - entry) if side == "LONG" else (entry - px_res)
-                    total_fpnl += diff * qty
-                est_fpnl = total_fpnl if all_priced else None
                 if tr.feed_event_id and tr.floating_pnl_at_time is not None and tr.in_position_flag:
                     est_fpnl = to_decimal(tr.floating_pnl_at_time)
-                    had_transient = False
+                else:
+                    total_fpnl = ZERO
+                    all_priced = True
+                    for position in overlapping:
+                        sym, side = position.symbol, position.position_side
+                        points = inventory.get(position.lifecycle_id, [])
+                        idx = bisect_right(points, t_ms, key=lambda point: point[0]) - 1
+                        if idx < 0:
+                            all_priced = False
+                            continue
+                        _, qty, entry = points[idx]
+                        if entry <= ZERO or qty <= ZERO:
+                            all_priced = False
+                            continue
+                        fetched_kline = True
+                        px_res = await _price_at(sym, t_ms)
+                        if isinstance(px_res, str):
+                            all_priced = False
+                            if px_res == "transient":
+                                had_transient = True
+                            else:
+                                had_empty = True
+                            continue
+                        diff = (px_res - entry) if side == "LONG" else (entry - px_res)
+                        total_fpnl += diff * qty
+                    est_fpnl = total_fpnl if all_priced else None
 
             if had_transient and not had_empty:
                 transient_skipped += 1
@@ -641,22 +640,13 @@ class BackfillService:
             tags = list(ev_eval.context_tags)
             if ev_eval.rule_version is not None:
                 tags.append(f"规则 v{ev_eval.rule_version}")
-            quality = "complete"
-            if est_fpnl is None:
-                quality = "no_kline" if had_empty else "incomplete_fills"
             computed[tr.id] = {
                 "floating_pnl_at_time": (d_str(est_fpnl, 2) or "0") if est_fpnl is not None else None,
                 "in_position_flag": in_pos,
                 "context_tags": tags,
-                "quality": quality,
                 "rule_version": ev_eval.rule_version,
-                "evidence": {
-                    "overlapping_count": len(overlapping),
-                    "replayed_symbols": sorted(set(used_replay_syms)),
-                    "had_empty_kline": had_empty,
-                },
             }
-            if in_pos:
+            if fetched_kline:
                 await asyncio.sleep(0.05)
 
         if not computed and transient_skipped > 0:
@@ -665,28 +655,6 @@ class BackfillService:
         if not computed and not dirty:
             return 0
 
-        merged_rows: dict[int, dict[str, Any]] = {}
-        valid_ids = {tr.id for tr in all_transfers}
-        for tid, prev_row in base_map.items():
-            if tid in valid_ids and tid not in computed:
-                merged_rows[tid] = {
-                    "floating_pnl_at_time": prev_row.floating_pnl_at_time,
-                    "in_position_flag": prev_row.in_position_flag,
-                    "context_tags_json": prev_row.context_tags_json,
-                    "quality": prev_row.quality,
-                    "evidence_json": prev_row.evidence_json,
-                }
-        for tid, item in computed.items():
-            merged_rows[tid] = {
-                "floating_pnl_at_time": item["floating_pnl_at_time"],
-                "in_position_flag": item["in_position_flag"],
-                "context_tags_json": json.dumps(item["context_tags"], ensure_ascii=False),
-                "quality": item["quality"],
-                "evidence_json": json.dumps(item["evidence"], ensure_ascii=False),
-            }
-
-        covered_count = len(merged_rows)
-        is_complete = covered_count >= len(all_transfers) and transient_skipped == 0
         with self._sf() as session, immediate_transaction(session):
             run = start_projection_run(
                 session,
@@ -701,32 +669,19 @@ class BackfillService:
             existing_tids = set(
                 session.scalars(select(TransferRecord.id).where(TransferRecord.trader_id == trader_id)).all()
             )
-            written = 0
-            for tid, vals in merged_rows.items():
-                if tid not in existing_tids:
-                    continue
-                session.add(
-                    TransferContextProjection(
-                        run_id=run.id,
-                        transfer_id=tid,
-                        floating_pnl_at_time=vals["floating_pnl_at_time"],
-                        in_position_flag=vals["in_position_flag"],
-                        context_tags_json=vals["context_tags_json"],
-                        quality=vals["quality"],
-                        evidence_json=vals["evidence_json"],
-                    )
-                )
-                written += 1
+            all_done = sorted((done_ids | set(computed)) & existing_tids)
+            is_complete = len(all_done) >= len(existing_tids) and transient_skipped == 0
             published = publish_projection_run(
                 session,
                 run.id,
                 expected_input_revision=input_rev,
-                result_count=written,
+                result_count=len(all_done),
                 covered_from_ms=all_transfers[0].occurred_at_ms,
                 covered_to_ms=all_transfers[-1].occurred_at_ms,
                 quality={
-                    "total": len(all_transfers),
-                    "covered": written,
+                    "total": len(existing_tids),
+                    "covered": len(all_done),
+                    "done_ids": all_done,
                     "transient_skipped": transient_skipped,
                     "complete": is_complete,
                 },

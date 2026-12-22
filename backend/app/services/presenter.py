@@ -4,7 +4,7 @@ import json
 from collections import defaultdict
 from typing import Any
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..domain.analytics import (
@@ -21,14 +21,12 @@ from ..models import (
     OrderRecord,
     OutboxTask,
     Position,
-    ProjectionHead,
     ProxyNode,
     RiskHistory,
     RiskRule,
     RiskState,
     SubscriptionOverride,
     Trader,
-    TransferContextProjection,
     TransferRecord,
 )
 from ..schemas import (
@@ -159,10 +157,7 @@ def order_to_out(o: OrderRecord, *, matched: bool = True) -> OrderRecordOut:
     )
 
 
-def transfer_to_out(tr: TransferRecord, ctx: TransferContextProjection | None = None) -> TransferOut:
-    fpnl = ctx.floating_pnl_at_time if ctx is not None else tr.floating_pnl_at_time
-    in_pos = ctx.in_position_flag if ctx is not None else tr.in_position_flag
-    tags_raw = ctx.context_tags_json if ctx is not None else tr.context_tags_json
+def transfer_to_out(tr: TransferRecord) -> TransferOut:
     return TransferOut(
         id=str(tr.id),
         source_id=tr.source_id,
@@ -175,9 +170,9 @@ def transfer_to_out(tr: TransferRecord, ctx: TransferContextProjection | None = 
         to_account=tr.to_account,
         principal_before=tr.principal_before,
         principal_ratio_pct=d_str(percentage(to_decimal(tr.amount), to_decimal(tr.principal_before)), 2),
-        floating_pnl_at_time=fpnl,
-        in_position_flag=in_pos,
-        context_tags=[str(x) for x in _json_list(tags_raw)],
+        floating_pnl_at_time=tr.floating_pnl_at_time,
+        in_position_flag=tr.in_position_flag,
+        context_tags=[str(x) for x in _json_list(tr.context_tags_json)],
         rule_version=tr.rule_version,
         feed_event_id=tr.feed_event_id,
     )
@@ -260,11 +255,7 @@ def build_trader_summary(
         current_copy_count=t.current_copy_count,
         max_copy_count=t.max_copy_count,
         total_copy_count=t.total_copy_count,
-        pnl_7d=t.pnl_7d,
         pnl_30d=t.pnl_30d,
-        roi_30d=t.roi_30d,
-        mdd_30d=t.mdd_30d,
-        win_rate_30d=t.win_rate_30d,
         active_position_count=len(positions),
         in_position_deposit_ratio_pct=str(cf["in_position_deposit_ratio_pct"]),
         sync_status="paused" if t.paused else t.sync_status,
@@ -296,49 +287,17 @@ def load_transfer_summary_rows(
     start_ms: int | None = None,
     end_ms: int | None = None,
 ) -> dict[str, list[TransferSummaryRow]]:
-    """Load transfer summary rows joined with the active `transfer_context` projection."""
+    """Load transfer summary rows directly from `transfer_records`."""
     if not trader_ids:
         return {}
-    stmt = (
-        select(
-            TransferRecord.trader_id,
-            TransferRecord.occurred_at_ms,
-            TransferRecord.direction,
-            TransferRecord.trans_type,
-            TransferRecord.amount,
-            TransferRecord.coin,
-            TransferRecord.floating_pnl_at_time,
-            TransferRecord.in_position_flag,
-            TransferContextProjection.run_id,
-            TransferContextProjection.floating_pnl_at_time.label("ctx_fpnl"),
-            TransferContextProjection.in_position_flag.label("ctx_in_pos"),
-        )
-        .outerjoin(
-            ProjectionHead,
-            and_(
-                ProjectionHead.trader_id == TransferRecord.trader_id,
-                ProjectionHead.name == "transfer_context",
-            ),
-        )
-        .outerjoin(
-            TransferContextProjection,
-            and_(
-                TransferContextProjection.run_id == ProjectionHead.active_run_id,
-                TransferContextProjection.transfer_id == TransferRecord.id,
-            ),
-        )
-        .where(TransferRecord.trader_id.in_(trader_ids))
-    )
+    stmt = select(TransferRecord).where(TransferRecord.trader_id.in_(trader_ids))
     if start_ms is not None:
         stmt = stmt.where(TransferRecord.occurred_at_ms >= start_ms)
     if end_ms is not None:
         stmt = stmt.where(TransferRecord.occurred_at_ms < end_ms)
 
     grouped: dict[str, list[TransferSummaryRow]] = defaultdict(list)
-    for r in session.execute(stmt).all():
-        has_ctx = r.run_id is not None
-        fpnl_raw = r.ctx_fpnl if has_ctx else r.floating_pnl_at_time
-        in_pos = bool(r.ctx_in_pos) if has_ctx else bool(r.in_position_flag)
+    for r in session.scalars(stmt).all():
         grouped[r.trader_id].append(
             TransferSummaryRow(
                 occurred_at_ms=r.occurred_at_ms,
@@ -346,8 +305,8 @@ def load_transfer_summary_rows(
                 trans_type=r.trans_type,
                 amount=to_decimal(r.amount),
                 coin=r.coin,
-                floating_pnl=to_decimal(fpnl_raw) if fpnl_raw is not None else None,
-                in_position=in_pos,
+                floating_pnl=to_decimal(r.floating_pnl_at_time) if r.floating_pnl_at_time is not None else None,
+                in_position=bool(r.in_position_flag),
             )
         )
     return grouped

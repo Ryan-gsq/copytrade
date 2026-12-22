@@ -23,6 +23,7 @@ from ..models import (
     TransferRecord,
 )
 from .ledger import WINDOW_SECONDS
+from .position_risk import initialize_round
 
 logger = logging.getLogger(__name__)
 
@@ -91,10 +92,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     current_copy_count=300,
                     max_copy_count=1000,
                     total_copy_count=468,
-                    pnl_7d="564108.70",
                     pnl_30d="1284108.70",
-                    roi_30d="1393.40",
-                    mdd_30d="65.55",
                     performance_json=json.dumps({
                         "7D": {"pnl": "564108.70", "roi": "57.56", "mdd": "26.2", "copierPnl": "18500"},
                         **{
@@ -102,7 +100,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                             for period in ("30D", "90D", "180D")
                         },
                     }),
-                    win_rate_30d="88.80",
                     sync_status="healthy",
                     priority="S",
                     poll_interval_seconds=10,
@@ -133,10 +130,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     current_copy_count=142,
                     max_copy_count=400,
                     total_copy_count=219,
-                    pnl_7d="-1120.50",
                     pnl_30d="9420.00",
-                    roi_30d="94.20",
-                    mdd_30d="18.40",
                     performance_json=json.dumps({
                         "7D": {"pnl": "-1120.50", "roi": "-9.34", "mdd": "11.20", "copierPnl": "-1820.00"},
                         **{
@@ -144,7 +138,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                             for period in ("30D", "90D", "180D")
                         },
                     }),
-                    win_rate_30d="68.50",
                     sync_status="healthy",
                     priority="S",
                     poll_interval_seconds=15,
@@ -175,10 +168,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     current_copy_count=280,
                     max_copy_count=500,
                     total_copy_count=390,
-                    pnl_7d="3210.00",
                     pnl_30d="14890.00",
-                    roi_30d="38.60",
-                    mdd_30d="9.20",
                     performance_json=json.dumps({
                         "7D": {"pnl": "3210.00", "roi": "7.10", "mdd": "3.40", "copierPnl": "6200.00"},
                         **{
@@ -186,7 +176,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                             for period in ("30D", "90D", "180D")
                         },
                     }),
-                    win_rate_30d="62.40",
                     sync_status="stale",
                     priority="A",
                     poll_interval_seconds=30,
@@ -215,10 +204,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     current_copy_count=64,
                     max_copy_count=200,
                     total_copy_count=88,
-                    pnl_7d="480.00",
                     pnl_30d="4120.00",
-                    roi_30d="19.80",
-                    mdd_30d="6.10",
                     performance_json=json.dumps({
                         "7D": {"pnl": "480.00", "roi": "1.96", "mdd": "1.80", "copierPnl": "920.00"},
                         **{
@@ -226,7 +212,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                             for period in ("30D", "90D", "180D")
                         },
                     }),
-                    win_rate_30d="71.00",
                     sync_status="paused",
                     paused=True,
                     priority="A",
@@ -678,7 +663,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                         "direction": "DEPOSIT",
                         "amount": "2000",
                         "coin": "USDT",
-                        "equity_before": "10000",
                         "principal_before": "10000",
                         "principal_ratio_pct": "20",
                         "floating_pnl": "-720",
@@ -838,4 +822,10 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                 ),
             ]
         )
+        session.flush()
+        for trader in session.scalars(select(Trader).where(
+            Trader.id.in_(select(Position.trader_id).where(Position.closed_at_ms == 0)),
+        )):
+            rows = list(session.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == trader.id)))
+            initialize_round(session, trader, rows)
     return True

@@ -95,11 +95,7 @@ class Trader(Base):
     current_copy_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_copy_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_copy_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    pnl_7d: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     pnl_30d: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    roi_30d: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    mdd_30d: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    win_rate_30d: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     performance_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Monitoring state
@@ -119,7 +115,6 @@ class Trader(Base):
     last_trusted_at_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     last_event_at_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_order_cursor: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_position_poll_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_order_poll_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_transfer_poll_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -422,7 +417,7 @@ class FeedEvent(Base):
     trader_name: Mapped[str] = mapped_column(String(255), nullable=False)
     primary_topic: Mapped[str] = mapped_column(String(16), nullable=False)  # position, funds, risk
     matched_topics_json: Mapped[str] = mapped_column(Text, nullable=False)  # ["funds","risk"]
-    action: Mapped[str] = mapped_column(String(32), nullable=False)  # OPEN, ADD, REDUCE, CLOSE, REVERSE, DEPOSIT, WITHDRAW, RISK_BREACH
+    action: Mapped[str] = mapped_column(String(32), nullable=False)  # OPEN, ADD, REDUCE, CLOSE, DEPOSIT, WITHDRAW, RISK_BREACH, RISK_RECOVERED
     symbol: Mapped[str | None] = mapped_column(String(64), nullable=True)
     position_side: Mapped[str | None] = mapped_column(String(16), nullable=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -566,17 +561,3 @@ class ProjectionHead(Base):
     active_run_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("projection_runs.id", ondelete="SET NULL"), nullable=True
     )
-
-
-class TransferContextProjection(Base):
-    __tablename__ = "transfer_context"
-
-    run_id: Mapped[int] = mapped_column(Integer, ForeignKey("projection_runs.id", ondelete="CASCADE"), primary_key=True)
-    transfer_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("transfer_records.id", ondelete="CASCADE"), primary_key=True
-    )
-    floating_pnl_at_time: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    in_position_flag: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    context_tags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
-    quality: Mapped[str] = mapped_column(String(24), nullable=False, default="complete")
-    evidence_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")

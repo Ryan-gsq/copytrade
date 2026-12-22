@@ -29,7 +29,6 @@ from app.models import (
     SyncState,
     Trader,
     TradingRound,
-    TransferContextProjection,
     TransferRecord,
 )
 
@@ -359,7 +358,6 @@ def test_delete_trader_purges_all_associated_data(tmp_path: Path) -> None:
                 s.add(run)
                 s.flush()
                 s.add(ProjectionHead(trader_id=tid, name="transfer_context", active_run_id=run.id))
-                s.add(TransferContextProjection(run_id=run.id, transfer_id=tr.id))
                 s.add(
                     OutboxTask(
                         event_id=evt_id,
@@ -401,7 +399,6 @@ def test_delete_trader_purges_all_associated_data(tmp_path: Path) -> None:
                 assert s.scalar(select(func.count()).select_from(model).where(model.trader_id == keep_id)) == (2 if model is Position else 1)
             assert s.scalar(select(func.count()).select_from(OutboxTask).where(OutboxTask.event_id == f"evt:{del_id}")) == 0
             assert s.scalar(select(func.count()).select_from(OutboxTask).where(OutboxTask.event_id == f"evt:{keep_id}")) == 1
-            assert s.scalar(select(func.count()).select_from(TransferContextProjection)) == 1
             # Global rules, targets, and proxies remain intact
             assert (s.scalar(select(func.count()).select_from(RiskRule).where(RiskRule.trader_id.is_(None))) or 0) >= 4
             assert s.get(NotificationTarget, "tg-del-test") is not None

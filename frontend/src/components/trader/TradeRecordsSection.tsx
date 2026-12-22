@@ -279,7 +279,7 @@ function SnapshotRows({ traderId, cycle }: { traderId: string; cycle: number }) 
         <details key={s.time + s.reason + i}>
           <summary className={`${row} cursor-pointer`}>
             <span>{fmtUtc8(s.time)}</span><span>{s.data.symbol && s.data.label ? `${s.data.symbol} ${s.data.label}` : reasons[s.reason] ?? s.reason} {s.estimated && '· 估算'}</span>
-            <span>权益 {fmtUsd(s.data.estimated_balance ?? s.data.account_equity, { decimals: 2 })}</span>
+            <span>权益 {fmtUsd(s.data.estimated_balance, { decimals: 2 })}</span>
             <span>浮盈亏 {money(s.data.floating_pnl)}</span>
             <span>杠杆 {fmtLeverage(s.data.nominal_leverage ?? null)}</span>
             <span>风险率 {fmtPct(s.data.margin_ratio_pct, { decimals: 2 })}</span>

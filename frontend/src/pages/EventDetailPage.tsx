@@ -110,8 +110,8 @@ export function EventDetailPage() {
               <div className="num text-[12px] text-[#6C6A64]">
                 {payload.reference_price ? '参考价' : payload.source === 'snapshot' ? '推算均价' : '成交均价'} {fmtPrice(String(payload.avg_price ?? ''))}
               </div>
-              {payload.account_equity != null && (
-                <div className="num text-[12px] text-[#6C6A64]">参考权益 {fmtUsd(String(payload.account_equity))}</div>
+              {payload.estimated_balance != null && (
+                <div className="num text-[12px] text-[#6C6A64]">参考权益 {fmtUsd(String(payload.estimated_balance))}</div>
               )}
             </div>
           ) : (

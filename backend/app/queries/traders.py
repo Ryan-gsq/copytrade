@@ -2,18 +2,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..domain.types import to_decimal
 from ..models import (
     FeedEvent,
     Position,
-    ProjectionHead,
     RiskRule,
     RiskState,
     Trader,
-    TransferContextProjection,
     TransferRecord,
 )
 from ..schemas import TraderSummaryOut, TransfersPageOut
@@ -108,25 +106,8 @@ def get_transfers_with_context(
     page: int = 1,
     page_size: int = 50,
 ) -> TransfersPageOut:
-    """Return paginated transfers joined with the active versioned `transfer_context` projection."""
-    stmt = (
-        select(TransferRecord, TransferContextProjection)
-        .outerjoin(
-            ProjectionHead,
-            and_(
-                ProjectionHead.trader_id == TransferRecord.trader_id,
-                ProjectionHead.name == "transfer_context",
-            ),
-        )
-        .outerjoin(
-            TransferContextProjection,
-            and_(
-                TransferContextProjection.run_id == ProjectionHead.active_run_id,
-                TransferContextProjection.transfer_id == TransferRecord.id,
-            ),
-        )
-        .where(TransferRecord.trader_id == trader_id)
-    )
+    """Return paginated transfers directly from `transfer_records`."""
+    stmt = select(TransferRecord).where(TransferRecord.trader_id == trader_id)
     count_stmt = select(func.count(TransferRecord.id)).where(TransferRecord.trader_id == trader_id)
     if direction and direction.upper() in ("DEPOSIT", "WITHDRAW"):
         d_up = direction.upper()
@@ -134,14 +115,14 @@ def get_transfers_with_context(
         count_stmt = count_stmt.where(TransferRecord.direction == d_up)
     total = session.scalar(count_stmt) or 0
     rows = list(
-        session.execute(
+        session.scalars(
             stmt.order_by(TransferRecord.occurred_at_ms.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         ).all()
     )
     return TransfersPageOut(
-        items=[transfer_to_out(tr, ctx) for tr, ctx in rows],
+        items=[transfer_to_out(tr) for tr in rows],
         total=total,
         page=page,
         page_size=page_size,

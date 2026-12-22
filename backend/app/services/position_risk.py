@@ -197,8 +197,7 @@ def equity_at_changes(
         equity += movement(delta.symbol, price)
         references.append(equity)
         sign = 1 if delta.side == "LONG" else -1
-        before = -delta.qty_before if delta.action == EventAction.REVERSE else delta.qty_before
-        quantities[delta.symbol] = quantities.get(delta.symbol, ZERO) + sign * (delta.qty_after - before)
+        quantities[delta.symbol] = quantities.get(delta.symbol, ZERO) + sign * (delta.qty_after - delta.qty_before)
         prices[delta.symbol] = price
     equity += sum((movement(symbol, mark) for symbol, mark in marks.items()), ZERO)
     return equity, references
@@ -264,7 +263,7 @@ def alert_metrics(
     symbol: str | None = None, side: str | None = None,
 ) -> dict[str, Any]:
     fields: dict[str, Any] = {
-        **portfolio.fields(), **risk.fields(portfolio.equity), "account_equity": d_str(portfolio.equity, 2),
+        **portfolio.fields(), **risk.fields(portfolio.equity),
     }
     if symbol:
         for p in positions:

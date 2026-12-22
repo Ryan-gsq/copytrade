@@ -32,7 +32,6 @@ from app.models import (
     ProjectionRun,
     SyncState,
     Trader,
-    TransferContextProjection,
     TransferRecord,
 )
 from app.ports.channel import DeliveryResult
@@ -66,7 +65,6 @@ from app.storage.progress import (
     set_backfill_cursor,
 )
 from app.storage.projections import (
-    active_transfer_contexts,
     mark_projection_dirty,
     publish_projection_run,
     start_projection_run,
@@ -350,7 +348,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
     try:
         r = adopt_and_upgrade(empty_eng)
         assert r.current_revision == "0001_initial"
-        assert r.table_count == 27
+        assert r.table_count == 26
         ok, fk = run_sqlite_integrity_check(empty_eng)
         assert ok and fk == 0
         with empty_eng.connect() as conn:
@@ -589,10 +587,8 @@ def test_sync_state_projection_cas_zero_feed_events_and_cascade_delete(
 
     with session_factory() as session:
         assert session.scalar(select(func.count(FeedEvent.seq))) == 0
-        ctx_map = active_transfer_contexts(session, tid)
-        assert len(ctx_map) == 1
         page = get_transfers_with_context(session, tid)
-        assert page.total == 1 and len(page.items) == 1
+        assert page.total == 1 and len(page.items) == 1 and page.items[0].context_tags
 
         # Verify CAS conflict supersedes stale run without clobbering active_run_id
         head = session.get(ProjectionHead, (tid, "transfer_context"))
@@ -612,7 +608,7 @@ def test_sync_state_projection_cas_zero_feed_events_and_cascade_delete(
         head_after = session.get(ProjectionHead, (tid, "transfer_context"))
         assert head_after is not None and head_after.active_run_id == prev_active
 
-        # Cascade delete trader -> removes all sync_state, projection_runs, projection_heads, transfer_context
+        # Cascade delete trader -> removes all sync_state, projection_runs, projection_heads, transfer_records
         with immediate_transaction(session):
             trader = session.get(Trader, tid)
             assert trader is not None
@@ -621,7 +617,6 @@ def test_sync_state_projection_cas_zero_feed_events_and_cascade_delete(
         assert session.scalar(select(func.count()).select_from(SyncState)) == 0
         assert session.scalar(select(func.count()).select_from(ProjectionRun)) == 0
         assert session.scalar(select(func.count()).select_from(ProjectionHead)) == 0
-        assert session.scalar(select(func.count()).select_from(TransferContextProjection)) == 0
         assert session.scalar(select(func.count()).select_from(TransferRecord)) == 0
 
 

@@ -22,7 +22,6 @@ from ..models import (
 from ..services.ledger import WINDOW_SECONDS, operation_fields
 from ..services.position_risk import snapshot_equity
 from ..services.presenter import load_transfer_summary_rows, order_to_out, transfer_to_out
-from ..storage.projections import active_transfer_contexts
 
 
 def matched_order_ids(tid: str) -> Any:
@@ -82,7 +81,6 @@ def ledger_page(
     cash = {t.source_id: t for t in session.scalars(select(TransferRecord).where(
         TransferRecord.trader_id == tid, TransferRecord.source_id.in_(cash_ids),
     ))}
-    contexts = active_transfer_contexts(session, tid) if cash_ids else {}
     event_ids = [op.event_id for op in ops.values() if op.event_id]
     event_ids.extend(t.feed_event_id for t in cash.values() if t.feed_event_id)
     context = {ev.id: json.loads(ev.payload_json) for ev in session.scalars(select(FeedEvent).where(
@@ -102,7 +100,7 @@ def ledger_page(
     for ref in refs:
         if ref.kind == "cash":
             tr = cash[ref.ref]
-            items.append({"kind": "cash", "cash": transfer_to_out(tr, contexts.get(tr.id)).model_dump(),
+            items.append({"kind": "cash", "cash": transfer_to_out(tr).model_dump(),
                           "metrics": context.get(tr.feed_event_id or "")})
             continue
         op = ops[ref.ref]

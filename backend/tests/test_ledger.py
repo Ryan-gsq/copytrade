@@ -230,7 +230,8 @@ def test_cash_already_in_exchange_balance_has_sequential_context(session_factory
         data = [json.loads(e.payload_json) for e in s.scalars(
             select(FeedEvent).where(FeedEvent.primary_topic == "funds").order_by(FeedEvent.seq)
         )]
-        assert [d["equity_before"] for d in data] == ["10000", "10500"]
+        assert all("equity_before" not in d for d in data)
+        assert [d["principal_before"] for d in data] == ["10000", "10500"]
         assert [d["estimated_balance"] for d in data] == ["10500", "10300"]
         assert [d["round_principal"] for d in data] == ["10500", "10500"]
         assert trader.estimated_balance == "10300"
@@ -390,3 +391,95 @@ def test_prune_old_poll_snapshots_keeps_open_rounds_and_events(session_factory: 
         assert deleted == 3
         kept = set(s.scalars(select(AccountSnapshot.reference)))
         assert kept == {"c-fresh-poll", "c-old-open", "c-old-ext", "o-old-poll", "o-old-bal", "flat-old-dep"}
+
+
+def test_review_fixes_inventory_order_transfer_cash_leverage_and_dnd_merge(
+    session_factory: sessionmaker[Session],
+) -> None:
+    from app.models import AppSetting, NotificationTarget, OutboxTask
+    from app.queries.ledger import snapshot_history
+    from app.services.backfill import _inventory
+    from app.services.policies import QUIET_HOURS_KEY
+
+    with session_factory() as s:
+        trader = trader_in(s)
+        t0 = 1_700_000_000_000
+        # 1. _inventory keeps same-ms OPEN -> ADD order across 1->2 digit order IDs
+        for i in range(1, 9):
+            s.add(fill(100 + i, 1, 1, symbol="XRPUSDT"))
+        o_open = fill(t0, 2, 100, symbol="ADAUSDT")
+        o_add = fill(t0, 3, 100, symbol="ADAUSDT")
+        o_add.source_id = "ADAUSDT-inv-2"
+        s.add_all([o_open, o_add])
+        s.commit()
+        ingest_position_snapshot(
+            s, trader_id=TID, one_way_symbols={"ADAUSDT"}, at_ms=t0 + 100, emit_events=False,
+            items=[PositionSnapshotItem("ADAUSDT", "BOTH", Decimal("5"), Decimal("100"), Decimal("100"))],
+        )
+        ada = s.scalars(select(Position).where(Position.symbol == "ADAUSDT")).one()
+        inv = _inventory(s, TID, [ada])
+        assert [qty for _, qty, _ in inv[ada.lifecycle_id]] == [Decimal("2"), Decimal("5")]
+
+        # 2. Transfer before a later-opened position omits misleading leverage_cash; aligned transfer records it
+        s.add(fill(t0 + 2_000, 10, 100, symbol="ETHUSDT"))
+        s.commit()
+        ingest_position_snapshot(
+            s, trader_id=TID, one_way_symbols={"ADAUSDT", "ETHUSDT"}, at_ms=t0 + 2_100, emit_events=False,
+            items=[
+                PositionSnapshotItem("ADAUSDT", "BOTH", Decimal("5"), Decimal("100"), Decimal("100")),
+                PositionSnapshotItem("ETHUSDT", "BOTH", Decimal("10"), Decimal("100"), Decimal("100")),
+            ],
+        )
+        trader.margin_balance = trader.estimated_balance = "10000"
+        trader.last_detail_poll_ms = t0 + 2_100
+        s.commit()
+        ingest_transfers(s, trader_id=TID, facts=[
+            TransferFact("between-legs", t0 + 1_000, "DEPOSIT", "LEAD_DEPOSIT", "USDT", Decimal("5000")),
+            TransferFact("aligned-dep", t0 + 3_000, "DEPOSIT", "LEAD_DEPOSIT", "USDT", Decimal("5000")),
+        ])
+        s_between = s.scalars(select(AccountSnapshot).where(AccountSnapshot.reference == "between-legs")).one()
+        s_aligned = s.scalars(select(AccountSnapshot).where(AccountSnapshot.reference == "aligned-dep")).one()
+        assert "leverage_cash" not in json.loads(s_between.data_json)
+        aligned_data = json.loads(s_aligned.data_json)
+        assert aligned_data.get("leverage_cash") is not None and aligned_data.get("nominal_leverage") is not None
+        impact = snapshot_history(s, TID, t0, 1, 30)["impact"]
+        assert impact is not None and Decimal(impact["cash"]) < 0
+
+        # 3. Fill 1 in DND + Fill 2 after DND ends creates an OutboxTask for the merged event
+        s.add(NotificationTarget(
+            id="tg-dnd", channel="telegram", label="TG", destination="123", enabled=True,
+            default_position=True, default_funds=True, default_risk=True, created_at_ms=t0,
+        ))
+        setting = s.get(AppSetting, QUIET_HOURS_KEY)
+        assert setting is not None
+        setting.value_json = json.dumps({
+            "global_mute": False, "dnd_enabled": True,
+            "dnd_start_hhmm": "00:00", "dnd_end_hhmm": "23:59", "allow_risk_breakthrough": False,
+        })
+        s.add(fill(t0 + 5_000, 1, 100, symbol="ADAUSDT"))
+        s.commit()
+        ingest_position_snapshot(
+            s, trader_id=TID, one_way_symbols={"ADAUSDT", "ETHUSDT"}, at_ms=t0 + 5_100,
+            items=[
+                PositionSnapshotItem("ADAUSDT", "BOTH", Decimal("6"), Decimal("100"), Decimal("100")),
+                PositionSnapshotItem("ETHUSDT", "BOTH", Decimal("10"), Decimal("100"), Decimal("100")),
+            ],
+        )
+        ev = s.scalars(select(FeedEvent).where(FeedEvent.symbol == "ADAUSDT", FeedEvent.action == "ADD")).one()
+        assert s.scalar(select(func.count(OutboxTask.id)).where(OutboxTask.event_id == ev.id)) == 0
+
+        setting.value_json = json.dumps({
+            "global_mute": False, "dnd_enabled": False,
+            "dnd_start_hhmm": "23:00", "dnd_end_hhmm": "08:00", "allow_risk_breakthrough": True,
+        })
+        s.add(fill(t0 + 6_000, 1, 100, symbol="ADAUSDT"))
+        s.commit()
+        ingest_position_snapshot(
+            s, trader_id=TID, one_way_symbols={"ADAUSDT", "ETHUSDT"}, at_ms=t0 + 6_100,
+            items=[
+                PositionSnapshotItem("ADAUSDT", "BOTH", Decimal("7"), Decimal("100"), Decimal("100")),
+                PositionSnapshotItem("ETHUSDT", "BOTH", Decimal("10"), Decimal("100"), Decimal("100")),
+            ],
+        )
+        assert ev.merge_count == 2
+        assert s.scalar(select(func.count(OutboxTask.id)).where(OutboxTask.event_id == ev.id)) == 1

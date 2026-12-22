@@ -337,8 +337,8 @@ def test_historical_entry_locks_estimated_principal(session_factory: sessionmake
         )
         trader = s.get(Trader, tid)
         assert trader
-        _, _, positions = portfolio_positions(s, trader, {"BTCUSDT": "52000"})
-        assert positions[0].entry_pct_estimated and positions[0].entry_notional_pct == "555.56"
+        portfolio, _, positions = portfolio_positions(s, trader, {"BTCUSDT": "52000"})
+        assert portfolio.principal_estimated and positions[0].entry_notional_pct == "555.56"
         assert positions[0].liquidation_price is None
         assert positions[0].liquidation_reason == "缺少维持保证金档位"
 

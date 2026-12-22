@@ -54,7 +54,6 @@ export interface ActivePosition extends Lifecycle {
   notional_value: string;
   entry_notional: string | null;
   entry_notional_pct: string | null;
-  entry_pct_estimated: boolean;
   account_pnl_pct: string | null;
   liquidation_price: string | null;
   liquidation_distance_pct: string | null;
@@ -120,11 +119,7 @@ export interface TraderSummary extends Portfolio {
   current_copy_count: number;
   max_copy_count: number;
   total_copy_count: number;
-  pnl_7d: string;
   pnl_30d: string;
-  roi_30d: string;
-  mdd_30d: string;
-  win_rate_30d: string;
   active_position_count: number;
   in_position_deposit_ratio_pct: string;
   sync_status: SyncStatus;
@@ -259,7 +254,6 @@ export interface Snapshots {
     reason: string;
     estimated: boolean;
     data: Partial<Omit<PositionSnapshot, 'positions'>> & {
-      account_equity?: string;
       label?: string;
       symbol?: string;
       qty_before?: string;

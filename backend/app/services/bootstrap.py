@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..db import immediate_transaction, now_ms
-from ..models import AppSetting, Position, ProxyNode, RiskRule, Trader
+from ..models import AppSetting, ProxyNode, RiskRule
 from .credentials import (
     ADMIN_PASSWORD_HASH_KEY,
     VAPID_PRIVATE_SECRET,
@@ -19,7 +19,6 @@ from .credentials import (
 )
 from .demo import seed_demo_if_empty
 from .policies import DEFAULT_QUIET_HOURS, DEFAULT_RISK_RULES, QUIET_HOURS_KEY, get_quiet_hours_dict
-from .position_risk import initialize_round
 
 logger = logging.getLogger(__name__)
 
@@ -78,12 +77,6 @@ def ensure_bootstrap(session: Session, settings: Settings) -> tuple[str, str]:
 
     if settings.seed_demo:
         seed_demo_if_empty(session, settings)
-    with immediate_transaction(session):
-        for trader in session.scalars(select(Trader).where(
-            Trader.id.in_(select(Position.trader_id).where(Position.closed_at_ms == 0)),
-        )):
-            rows = list(session.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == trader.id)))
-            initialize_round(session, trader, rows)
     return pub, priv
 
 

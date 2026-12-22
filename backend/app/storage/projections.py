@@ -7,7 +7,7 @@ from typing import Any, cast
 from sqlalchemy import CursorResult, delete, select, update
 from sqlalchemy.orm import Session
 
-from ..models import ProjectionHead, ProjectionRun, Trader, TransferContextProjection
+from ..models import ProjectionHead, ProjectionRun, Trader
 
 
 def _now_ms() -> int:
@@ -175,18 +175,6 @@ def publish_projection_run(
         if prev is not None and prev.status == "published":
             prev.status = "superseded"
     return True
-
-
-def active_transfer_contexts(session: Session, trader_id: str) -> dict[int, TransferContextProjection]:
-    head = session.get(ProjectionHead, (trader_id, "transfer_context"))
-    if head is None or head.active_run_id is None:
-        return {}
-    rows = list(
-        session.scalars(
-            select(TransferContextProjection).where(TransferContextProjection.run_id == head.active_run_id)
-        ).all()
-    )
-    return {r.transfer_id: r for r in rows}
 
 
 def prune_old_runs(session: Session, trader_id: str, name: str, *, keep: int = 2) -> int:

@@ -195,7 +195,7 @@ class CollectorService:
             # Sync confirmed closed positions BEFORE transfers so overlap & mins_since_close are fresh
             await self._sync_position_history(trader_id, portfolio_id, max_pages=3)
             await self._sync_transfers(trader_id, portfolio_id, max_pages=3, historical=False)
-        if due_pos or due_order:
+        if due_pos or due_order or due_detail:
             await self._sync_positions(trader_id, portfolio_id, pos_show=pos_show, historical=False)
         if force:
             with self._sf() as session, immediate_transaction(session):
@@ -342,7 +342,6 @@ class CollectorService:
             t.close_lead_count = int(detail.get("closeLeadCount") or 0)
             t.profit_sharing_rate = d_str(to_decimal(detail.get("profitSharingRate")), 2) or "0"
             t.description = detail.get("descTranslate") or detail.get("description") or t.description
-            prev_start_time = t.start_time_ms
             if detail.get("startTime"):
                 t.start_time_ms = int(detail["startTime"])
             t.margin_balance = d_str(to_decimal(detail.get("marginBalance")), 2) or "0"
@@ -354,11 +353,6 @@ class CollectorService:
             t.total_copy_count = int(detail.get("totalCopyCount") or 0)
             if perf_30 := performance.get("30D"):
                 t.pnl_30d = d_str(to_decimal(perf_30.get("pnl")), 2) or t.pnl_30d
-                t.roi_30d = d_str(to_decimal(perf_30.get("roi")), 2) or t.roi_30d
-                t.mdd_30d = d_str(to_decimal(perf_30.get("mdd")), 2) or t.mdd_30d
-                t.win_rate_30d = d_str(to_decimal(perf_30.get("winRate")), 2) or t.win_rate_30d
-            if perf_7 := performance.get("7D"):
-                t.pnl_7d = d_str(to_decimal(perf_7.get("pnl")), 2) or t.pnl_7d
             effective_chart = chart_rows if chart_rows else (prev_perf.get("chart_pnl") or [])
             has_chart = bool(effective_chart)
             t.performance_json = json.dumps(
@@ -377,8 +371,6 @@ class CollectorService:
             advance_sync_state(session, trader_id, "detail", "live", at_ms=ts)
             if has_chart:
                 mark_projection_dirty(session, trader_id, "daily_equity")
-            if t.start_time_ms != prev_start_time:
-                mark_projection_dirty(session, trader_id, "transfer_context")
 
         if has_chart:
             self._backfill.rebuild_daily_equity(trader_id)
@@ -684,7 +676,6 @@ class CollectorService:
         total_inserted = 0
         min_ut: int | None = None
         max_ut: int | None = None
-        last_cursor: str | None = None
 
         def _ingest_rows(session: Session, rows: list[dict[str, Any]]) -> int:
             nonlocal min_ut, max_ut
@@ -776,7 +767,6 @@ class CollectorService:
                 if not next_cur or len(rows) < page_size:
                     exhausted = True
                     break
-                last_cursor = next_cur
                 if stop_on_dup and inserted_in_page == 0:
                     break
                 cursor = next_cur
@@ -813,15 +803,12 @@ class CollectorService:
                     if exhausted or not next_cur:
                         break
                     bf_cursor = next_cur
-                    last_cursor = next_cur
 
             ts_done = now_ms()
             with self._sf() as session, immediate_transaction(session):
                 t = session.get(Trader, trader_id)
                 if t is not None:
                     t.last_order_poll_ms = ts_done
-                    if last_cursor is not None:
-                        t.last_order_cursor = last_cursor
                 advance_sync_state(
                     session,
                     trader_id,

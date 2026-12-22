@@ -169,7 +169,6 @@ def publish_event_in_tx(
             session.execute(update(OutboxTask).where(
                 OutboxTask.event_id == ev.id, OutboxTask.target_id == rec.target_id, OutboxTask.status == "sent",
             ).values(status="pending", attempts=0, next_attempt_at_ms=ts))
-            continue
         stmt = insert_or_ignore(
             session,
             OutboxTask,
@@ -428,7 +427,6 @@ def _apply_position_changes(
         row.quantity = d_str(delta.qty_after) or "0"
         row.mark_price = d_str(delta.price) or "0"
         metrics: dict[str, Any] = {
-            "account_equity": d_str(reference, 2),
             "unrealized_pnl": d_str(delta.unrealized_pnl, 2),
             "before_leverage": d_str(prior_portfolio.leverage, 2),
             "before_down_pct": d_str(prior_risk.down_pct, 2),
@@ -846,7 +844,6 @@ def ingest_transfers(
                 ).order_by(Position.closed_at_ms.desc()).limit(1)
             )
             mins_since_close = (fact.occurred_at_ms - prev_close) // 60_000 if prev_close is not None else None
-            eq_before = cur_margin if not is_hist and cur_margin > ZERO else None
             in_round = trader.current_round is not None and fact.occurred_at_ms >= trader.current_round.started_at_ms
             principal_before = None
             if in_round and fact.occurred_at_ms != previous_ms:
@@ -884,19 +881,23 @@ def ingest_transfers(
                 reason = ev_eval.risk_reason
                 if reason and estimated_pnl:
                     reason = f"【推算】{reason}"
-                context: dict[str, Any] = {
-                    "before_leverage": d_str(before.leverage, 2),
-                    "before_down_pct": d_str(before_risk.down_pct, 2),
-                    "before_up_pct": d_str(before_risk.up_pct, 2),
-                }
+                context: dict[str, Any] = {}
                 if in_round:
                     context.update(capital.fields())
-                    cash_change = fact.amount if fact.direction == "DEPOSIT" else -fact.amount
-                    prior_equity = cur_margin - cash_change
-                    if prior_equity > ZERO and cur_margin > ZERO and fact.coin == "USDT":
-                        context["leverage_cash"] = d_str(before.notional / cur_margin - before.notional / prior_equity, 8)
-                        context["before_leverage"] = d_str(before.notional / prior_equity, 2)
                     if fpnl is not None and active and len(active) == len(active_positions):
+                        context.update({
+                            "before_leverage": d_str(before.leverage, 2),
+                            "before_down_pct": d_str(before_risk.down_pct, 2),
+                            "before_up_pct": d_str(before_risk.up_pct, 2),
+                        })
+                        cash_change = fact.amount if fact.direction == "DEPOSIT" else -fact.amount
+                        prior_equity = cur_margin - cash_change
+                        if (
+                            (trader.last_detail_poll_ms or trader.last_position_poll_ms)
+                            and prior_equity > ZERO and cur_margin > ZERO and fact.coin == "USDT"
+                        ):
+                            context["leverage_cash"] = d_str(before.notional / cur_margin - before.notional / prior_equity, 8)
+                            context["before_leverage"] = d_str(before.notional / prior_equity, 2)
                         portfolio, risk, _ = value_portfolio(session, trader, capital=capital)
                         context.update(portfolio.fields())
                         context.update(risk.fields(portfolio.equity))
@@ -905,7 +906,7 @@ def ingest_transfers(
                 record_snapshot(
                     session, trader, fact.occurred_at_ms, fact.direction, fact.source_id,
                     {
-                        **context, "estimated_balance": d_str(cur_margin), "equity_before": d_str(eq_before),
+                        **context, "estimated_balance": d_str(cur_margin),
                         "amount": d_str(fact.amount), "coin": fact.coin,
                     },
                     round_start=trader.current_round.started_at_ms if (in_round and trader.current_round) else None,
@@ -928,7 +929,7 @@ def ingest_transfers(
                         "trans_type": fact.trans_type,
                         "amount": d_str(fact.amount, 4),
                         "coin": fact.coin,
-                        "equity_before": d_str(eq_before, 2),
+                        "estimated_balance": d_str(cur_margin, 2),
                         **context,
                         "principal_before": d_str(principal_before, 2),
                         "principal_ratio_pct": d_str(ev_eval.principal_ratio_pct, 2),

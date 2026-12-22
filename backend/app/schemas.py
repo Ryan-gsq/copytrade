@@ -244,7 +244,6 @@ class ActivePositionOut(LifecycleOut):
     notional_value: str
     entry_notional: str | None
     entry_notional_pct: str | None
-    entry_pct_estimated: bool
     account_pnl_pct: str | None
     liquidation_price: str | None
     liquidation_distance_pct: str | None
@@ -383,11 +382,7 @@ class TraderSummaryOut(PortfolioOut):
     current_copy_count: int
     max_copy_count: int
     total_copy_count: int
-    pnl_7d: str
     pnl_30d: str
-    roi_30d: str
-    mdd_30d: str
-    win_rate_30d: str
     active_position_count: int
     in_position_deposit_ratio_pct: str
     sync_status: str
