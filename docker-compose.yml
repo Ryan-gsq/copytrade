@@ -50,7 +50,6 @@ services:
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:admin@copytrade.local}
       SEED_DEMO: ${SEED_DEMO:-false}
-      MERGE_WINDOW_SECONDS: ${MERGE_WINDOW_SECONDS:-15}
       ENABLE_MARKET_WS: ${ENABLE_MARKET_WS:-true}
       AUTO_MIGRATE: "false"
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -97,7 +96,6 @@ services:
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:admin@copytrade.local}
       SEED_DEMO: "false"
-      MERGE_WINDOW_SECONDS: ${MERGE_WINDOW_SECONDS:-15}
       ENABLE_MARKET_WS: ${ENABLE_MARKET_WS:-true}
       AUTO_MIGRATE: "false"
       LOG_LEVEL: ${LOG_LEVEL:-INFO}

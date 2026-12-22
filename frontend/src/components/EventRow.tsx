@@ -14,7 +14,7 @@ interface EventRowProps {
 }
 
 export function EventRow({ event, selected = false, onSelect, compact = false, dark = false, linkToLanding = false }: EventRowProps) {
-  const isRisk = event.has_risk || event.matched_topics.includes('risk');
+  const recovered = event.action === 'RISK_RECOVERED';
 
   const inner = (
     <div
@@ -24,12 +24,12 @@ export function EventRow({ event, selected = false, onSelect, compact = false, d
           : `px-4 py-3.5 border-b border-[#EBE6DF] ${
               selected ? 'bg-[#F5F0E8]' : 'bg-white hover:bg-[#FAF9F5]'
             }`
-      } ${isRisk ? 'border-l-[3px] border-l-[#D48A1E]' : ''}`}
+      } ${recovered ? 'border-l-[3px] border-l-[#228B67]' : event.has_risk ? 'border-l-[3px] border-l-[#D48A1E]' : ''}`}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           {event.matched_topics.map((t) => (
-            <TopicBadge key={t} topic={t} dark={dark} />
+            <TopicBadge key={t} topic={t} recovered={recovered} dark={dark} />
           ))}
           <MergeChip count={event.merge_count} windowSeconds={event.merge_window_seconds} />
         </div>

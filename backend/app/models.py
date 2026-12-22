@@ -2,14 +2,16 @@ from __future__ import annotations
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     ForeignKey,
     Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .storage.base import Base
 
@@ -84,6 +86,10 @@ class Trader(Base):
     # Latest cached metrics (Decimal strings)
     margin_balance: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     estimated_balance: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
+    current_round: Mapped[TradingRound | None] = relationship(
+        primaryjoin="and_(Trader.id == TradingRound.trader_id, TradingRound.closed_at_ms == 0)",
+        lazy="joined", viewonly=True,
+    )
     copy_aum: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     copier_pnl: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     current_copy_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -135,18 +141,38 @@ class MaintenanceSchedule(Base):
     fetched_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
-class ActivePosition(Base):
-    __tablename__ = "active_positions"
+class TradingRound(Base):
+    __tablename__ = "rounds"
+    trader_id: Mapped[str] = mapped_column(ForeignKey("traders.id", ondelete="CASCADE"), primary_key=True)
+    started_at_ms: Mapped[int] = mapped_column(Integer, primary_key=True)
+    closed_at_ms: Mapped[int] = mapped_column(Integer, default=0)
+    opening_balance: Mapped[str | None] = mapped_column(String(48))
+    estimated_at_ms: Mapped[int | None] = mapped_column(Integer)
+    closing_equity: Mapped[str | None] = mapped_column(String(48))
+    __table_args__ = (
+        Index("uq_round_open", "trader_id", unique=True, sqlite_where=text("closed_at_ms = 0")),
+    )
+
+
+class PositionReport(Base):
+    __tablename__ = "position_reports"
+    trader_id: Mapped[str] = mapped_column(ForeignKey("traders.id", ondelete="CASCADE"), primary_key=True)
+    source_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    observed_at_ms: Mapped[int] = mapped_column(Integer)
+    payload_json: Mapped[str] = mapped_column(Text)
+
+
+class Position(Base):
+    __tablename__ = "positions"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     trader_id: Mapped[str] = mapped_column(String(64), ForeignKey("traders.id", ondelete="CASCADE"), nullable=False)
     symbol: Mapped[str] = mapped_column(String(64), nullable=False)
     position_side: Mapped[str] = mapped_column(String(16), nullable=False)  # LONG, SHORT
     lifecycle_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    quantity: Mapped[str] = mapped_column(String(48), nullable=False)
-    entry_price: Mapped[str] = mapped_column(String(48), nullable=False)
-    entry_notional_pct: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    mark_price: Mapped[str] = mapped_column(String(48), nullable=False)
+    quantity: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
+    entry_price: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
+    mark_price: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     leverage: Mapped[str] = mapped_column(String(16), nullable=False, default="1")
     isolated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     unrealized_pnl: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
@@ -154,49 +180,93 @@ class ActivePosition(Base):
     notional_value: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     is_estimated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     behavior_tags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
-    opened_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    updated_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    opened_at_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
-    # First-class monotonic MFE/MAE tracking (sampling lower bound)
+    closed_at_ms: Mapped[int] = mapped_column(Integer, default=0)
+    round_start_ms: Mapped[int | None] = mapped_column(Integer)
+    source: Mapped[str] = mapped_column(String(32), default="snapshot")
+    report_id: Mapped[str | None] = mapped_column(String(128))
     mfe_pct: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     mfe_pnl: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    mfe_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    mfe_at_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     mae_pct: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     mae_pnl: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    mae_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    mae_at_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
-    __table_args__ = (UniqueConstraint("trader_id", "symbol", "position_side", name="uq_active_pos_key"),)
-
-
-class ClosedPosition(Base):
-    __tablename__ = "closed_positions"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    trader_id: Mapped[str] = mapped_column(String(64), ForeignKey("traders.id", ondelete="CASCADE"), nullable=False)
-    lifecycle_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
-    position_side: Mapped[str] = mapped_column(String(16), nullable=False)  # LONG, SHORT
-    leverage: Mapped[str] = mapped_column(String(16), nullable=False, default="1")
-    isolated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    avg_cost: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    avg_close_price: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    max_open_interest: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    closed_volume: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    realized_pnl: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    roi_pct: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    opened_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    closed_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    mfe_pct: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    mfe_pnl: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    mae_pct: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    mae_pnl: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    mfe_capture_ratio: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    source: Mapped[str] = mapped_column(String(32), nullable=False, default="binance")
-    behavior_tags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    avg_close_price: Mapped[str] = mapped_column(String(48), default="0")
+    max_open_interest: Mapped[str] = mapped_column(String(48), default="0")
+    closed_volume: Mapped[str] = mapped_column(String(48), default="0")
+    realized_pnl: Mapped[str] = mapped_column(String(48), default="0")
+    roi_pct: Mapped[str] = mapped_column(String(48), default="0")
+    mfe_capture_ratio: Mapped[str | None] = mapped_column(String(48))
+    fill_pnl: Mapped[str | None] = mapped_column(String(48))
+    first_qty: Mapped[str | None] = mapped_column(String(48))
+    first_price: Mapped[str | None] = mapped_column(String(48))
+    peak_notional: Mapped[str] = mapped_column(String(48), default="0")
+    add_count: Mapped[int] = mapped_column(Integer, default=0)
+    reduce_count: Mapped[int] = mapped_column(Integer, default=0)
+    adverse_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_trade_ms: Mapped[int | None] = mapped_column(Integer)
+    underwater_since_ms: Mapped[int | None] = mapped_column(Integer)
+    max_underwater_ms: Mapped[int] = mapped_column(Integer, default=0)
+    max_leverage: Mapped[str | None] = mapped_column(String(48))
+    closest_pct: Mapped[str | None] = mapped_column(String(48))
+    closest_at_ms: Mapped[int | None] = mapped_column(Integer)
 
     __table_args__ = (
-        UniqueConstraint("trader_id", "lifecycle_id", name="uq_closed_pos_lifecycle"),
-        Index("ix_closed_pos_trader_closed", "trader_id", "closed_at_ms"),
+        UniqueConstraint("trader_id", "lifecycle_id"),
+        UniqueConstraint("trader_id", "report_id"),
+        Index("uq_open_position", "trader_id", "symbol", "position_side", unique=True,
+              sqlite_where=text("closed_at_ms = 0")),
+        Index("ix_positions_closed", "trader_id", "closed_at_ms"),
+    )
+
+
+class Operation(Base):
+    __tablename__ = "operations"
+    trader_id: Mapped[str] = mapped_column(ForeignKey("traders.id", ondelete="CASCADE"), primary_key=True)
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    lifecycle_id: Mapped[str] = mapped_column(String(128))
+    round_start_ms: Mapped[int | None] = mapped_column(Integer)
+    symbol: Mapped[str] = mapped_column(String(64))
+    position_side: Mapped[str] = mapped_column(String(8))
+    side: Mapped[str] = mapped_column(String(4))
+    action: Mapped[str] = mapped_column(String(12))
+    started_at_ms: Mapped[int] = mapped_column(Integer)
+    ended_at_ms: Mapped[int] = mapped_column(Integer)
+    qty_before: Mapped[str] = mapped_column(String(48))
+    qty_after: Mapped[str] = mapped_column(String(48))
+    entry_before: Mapped[str | None] = mapped_column(String(48))
+    entry_after: Mapped[str | None] = mapped_column(String(48))
+    avg_price: Mapped[str] = mapped_column(String(48))
+    quote_value: Mapped[str] = mapped_column(String(48))
+    realized_pnl: Mapped[str | None] = mapped_column(String(48))
+    parts_json: Mapped[str] = mapped_column(Text)
+    event_id: Mapped[str | None] = mapped_column(String(128))
+    __table_args__ = (
+        CheckConstraint("action IN ('OPEN','ADD','REDUCE','CLOSE')"),
+        Index("ix_operation_time", "trader_id", "ended_at_ms"),
+        Index("ix_operation_position", "trader_id", "lifecycle_id", "started_at_ms"),
+    )
+
+
+class AccountSnapshot(Base):
+    __tablename__ = "account_snapshots"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trader_id: Mapped[str] = mapped_column(ForeignKey("traders.id", ondelete="CASCADE"))
+    round_start_ms: Mapped[int | None] = mapped_column(Integer)
+    as_of_ms: Mapped[int] = mapped_column(Integer)
+    collected_at_ms: Mapped[int] = mapped_column(Integer)
+    balance_at_ms: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(32))
+    reference: Mapped[str] = mapped_column(String(160))
+    estimated: Mapped[bool] = mapped_column(Boolean)
+    data_json: Mapped[str] = mapped_column(Text)
+    __table_args__ = (
+        UniqueConstraint("trader_id", "reason", "reference"),
+        Index("ix_snapshot_time", "trader_id", "as_of_ms"),
+        Index("ix_snapshot_round_time", "trader_id", "round_start_ms", "as_of_ms"),
     )
 
 
@@ -238,8 +308,7 @@ class TransferRecord(Base):
     amount: Mapped[str] = mapped_column(String(48), nullable=False)
     from_account: Mapped[str | None] = mapped_column(String(128), nullable=True)
     to_account: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    equity_before: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    equity_ratio_pct: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    principal_before: Mapped[str | None] = mapped_column(String(48), nullable=True)
     floating_pnl_at_time: Mapped[str | None] = mapped_column(String(48), nullable=True)
     in_position_flag: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     context_tags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
@@ -288,27 +357,6 @@ class CopyistLifecycle(Base):
     total_roi_pct: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
 
     __table_args__ = (UniqueConstraint("trader_id", "copy_portfolio_id", name="uq_copier_life"),)
-
-
-class PendingMergeWindow(Base):
-    __tablename__ = "pending_merge_windows"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    trader_id: Mapped[str] = mapped_column(String(64), ForeignKey("traders.id", ondelete="CASCADE"), nullable=False)
-    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
-    position_side: Mapped[str] = mapped_column(String(16), nullable=False)
-    action: Mapped[str] = mapped_column(String(16), nullable=False)  # ADD, REDUCE
-    started_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    flush_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    last_event_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    merge_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    qty_before: Mapped[str] = mapped_column(String(48), nullable=False)
-    qty_after: Mapped[str] = mapped_column(String(48), nullable=False)
-    avg_price: Mapped[str] = mapped_column(String(48), nullable=False)
-    realized_pnl: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
-    payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
-
-    __table_args__ = (UniqueConstraint("trader_id", "symbol", "position_side", name="uq_merge_window_key"),)
 
 
 class RiskRule(Base):
@@ -444,6 +492,7 @@ class OutboxTask(Base):
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
     next_attempt_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     lease_expires_at_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    claimed_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     receipt: Mapped[str | None] = mapped_column(String(512), nullable=True)
     last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -526,8 +575,6 @@ class TransferContextProjection(Base):
     transfer_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("transfer_records.id", ondelete="CASCADE"), primary_key=True
     )
-    equity_before: Mapped[str | None] = mapped_column(String(48), nullable=True)
-    equity_ratio_pct: Mapped[str | None] = mapped_column(String(32), nullable=True)
     floating_pnl_at_time: Mapped[str | None] = mapped_column(String(48), nullable=True)
     in_position_flag: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     context_tags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")

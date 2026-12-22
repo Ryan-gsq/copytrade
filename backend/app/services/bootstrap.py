@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import logging
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..db import immediate_transaction, now_ms
-from ..models import AppSetting, ProxyNode, RiskRule
+from ..models import AppSetting, Position, ProxyNode, RiskRule, Trader
 from .credentials import (
     ADMIN_PASSWORD_HASH_KEY,
     VAPID_PRIVATE_SECRET,
@@ -18,6 +19,7 @@ from .credentials import (
 )
 from .demo import seed_demo_if_empty
 from .policies import DEFAULT_QUIET_HOURS, DEFAULT_RISK_RULES, QUIET_HOURS_KEY, get_quiet_hours_dict
+from .position_risk import initialize_round
 
 logger = logging.getLogger(__name__)
 
@@ -59,9 +61,9 @@ def ensure_bootstrap(session: Session, settings: Settings) -> tuple[str, str]:
                         updated_at_ms=ts,
                     )
                 )
-            elif existing_rule.description != str(item["description"]):
-                # Refresh descriptive copy without changing user thresholds, enabled state, or version
-                existing_rule.description = str(item["description"])
+            for rule in session.scalars(select(RiskRule).where(RiskRule.metric == item["metric"])):
+                rule.name = str(item["name"])
+                rule.description = str(item["description"])
         if session.get(AppSetting, QUIET_HOURS_KEY) is None:
             session.add(
                 AppSetting(
@@ -76,6 +78,12 @@ def ensure_bootstrap(session: Session, settings: Settings) -> tuple[str, str]:
 
     if settings.seed_demo:
         seed_demo_if_empty(session, settings)
+    with immediate_transaction(session):
+        for trader in session.scalars(select(Trader).where(
+            Trader.id.in_(select(Position.trader_id).where(Position.closed_at_ms == 0)),
+        )):
+            rows = list(session.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == trader.id)))
+            initialize_round(session, trader, rows)
     return pub, priv
 
 

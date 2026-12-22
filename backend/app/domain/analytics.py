@@ -19,6 +19,7 @@ class TransferSummaryRow:
     amount: Decimal
     floating_pnl: Decimal | None
     in_position: bool
+    coin: str = "USDT"
 
 
 @dataclass(frozen=True)

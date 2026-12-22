@@ -116,7 +116,7 @@ def test_multi_match_transfer_routing_dedup() -> None:
         direction="DEPOSIT",
         trans_type="LEAD_DEPOSIT",
         amount=Decimal("2000"),
-        equity_before=Decimal("10000"),
+        principal_before=Decimal("10000"),
         floating_pnl=Decimal("-720"),
         in_position=True,
         minutes_since_last_close=None,

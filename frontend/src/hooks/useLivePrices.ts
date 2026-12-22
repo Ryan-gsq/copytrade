@@ -1,11 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { triggerUnauthorized } from '../api/client';
-import type { ActivePosition } from '../api/types';
+import type { PositionSnapshot } from '../api/types';
 
-interface LivePortfolio {
+interface LivePortfolio extends PositionSnapshot {
   traderId: string;
-  equity: string;
-  positions: ActivePosition[];
   source: 'ws' | 'rest';
   updatedAt: number;
   complete: boolean;
@@ -29,20 +27,18 @@ export function useLivePrices(traderId: string, symbols: string[], enabled: bool
     });
     es.addEventListener('prices', (evt) => {
       try {
-        const data = JSON.parse((evt as MessageEvent).data) as {
+        const data = JSON.parse((evt as MessageEvent).data) as PositionSnapshot & {
           prices?: Record<string, string>;
           ts?: number;
           connected?: boolean;
           source?: 'ws' | 'rest';
-          equity?: string;
-          positions?: ActivePosition[];
         };
-        if (!data.connected || !data.positions || !data.equity || !data.ts) {
+        if (!data.connected || !data.positions || !data.estimated_balance || !data.ts) {
           setLive(null);
           return;
         }
         setLive({
-          traderId, equity: data.equity, positions: data.positions,
+          ...data, traderId,
           source: data.source ?? 'ws', updatedAt: data.ts,
           complete: data.positions.every(p => Boolean(data.prices?.[p.symbol])),
         });

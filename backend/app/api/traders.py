@@ -2,42 +2,32 @@ from __future__ import annotations
 
 import json
 import uuid
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..db import immediate_transaction, now_ms
 from ..models import (
-    ActivePosition,
     AdminSession,
-    ClosedPosition,
-    CopyistLifecycle,
-    DailyEquityCashflow,
-    FeedEvent,
     OrderRecord,
-    OutboxTask,
-    PendingMergeWindow,
-    ProjectionHead,
-    ProjectionRun,
+    Position,
     ProxyNode,
     RiskHistory,
     RiskRule,
     RiskState,
     SubscriptionOverride,
-    SyncState,
     Trader,
-    TransferContextProjection,
-    TransferRecord,
 )
 from ..ports.exchange import ExchangeAdapter
 from ..queries.analytics import get_trader_analytics, get_trader_equity_cashflow
+from ..queries.ledger import ledger_page, matched_order_ids, round_history, snapshot_history
 from ..queries.traders import get_transfers_with_context, list_trader_summaries
 from ..schemas import (
     ActivePositionOut,
     AnalyticsOut,
-    ClosedPositionOut,
     EquityCashflowOut,
     FollowTraderRequest,
     OrdersPageOut,
@@ -155,9 +145,10 @@ def get_trader(
 ) -> TraderDetailOut:
     t = _get_trader_or_404(session, trader_id)
     summary = trader_to_summary(session, t)
-    _, positions = portfolio_positions(session, t)
+    _, risk, positions = portfolio_positions(session, t)
     return TraderDetailOut(
         **summary.model_dump(),
+        **risk.model_dump(),
         description=t.description,
         positions=positions,
     )
@@ -205,37 +196,6 @@ def unfollow_trader(
 ) -> dict[str, bool]:
     with immediate_transaction(session):
         _get_trader_or_404(session, trader_id)
-        event_ids = select(FeedEvent.id).where(FeedEvent.trader_id == trader_id)
-        run_ids = select(ProjectionRun.id).where(ProjectionRun.trader_id == trader_id)
-        transfer_ids = select(TransferRecord.id).where(TransferRecord.trader_id == trader_id)
-
-        session.execute(delete(OutboxTask).where(OutboxTask.event_id.in_(event_ids)))
-        session.execute(
-            delete(TransferContextProjection).where(
-                or_(
-                    TransferContextProjection.run_id.in_(run_ids),
-                    TransferContextProjection.transfer_id.in_(transfer_ids),
-                )
-            )
-        )
-        session.execute(delete(ProjectionHead).where(ProjectionHead.trader_id == trader_id))
-        session.execute(delete(ProjectionRun).where(ProjectionRun.trader_id == trader_id))
-        for model in (
-            ActivePosition,
-            ClosedPosition,
-            OrderRecord,
-            TransferRecord,
-            DailyEquityCashflow,
-            CopyistLifecycle,
-            PendingMergeWindow,
-            RiskRule,
-            RiskState,
-            RiskHistory,
-            FeedEvent,
-            SubscriptionOverride,
-            SyncState,
-        ):
-            session.execute(delete(model).where(model.trader_id == trader_id))
         session.execute(delete(Trader).where(Trader.id == trader_id))
     return {"ok": True}
 
@@ -260,46 +220,62 @@ def get_positions(
     _admin: AdminSession = Depends(require_admin),
     session: Session = Depends(get_db),
 ) -> list[ActivePositionOut]:
-    _, positions = portfolio_positions(session, _get_trader_or_404(session, trader_id))
+    _, _, positions = portfolio_positions(session, _get_trader_or_404(session, trader_id))
     return positions
 
 
-@router.get("/{trader_id}/closed-positions", response_model=list[ClosedPositionOut])
+@router.get("/{trader_id}/closed-positions")
 def get_closed_positions(
     trader_id: str,
-    limit: int = Query(default=100, ge=1, le=500),
+    cycle: int | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=200),
     _admin: AdminSession = Depends(require_admin),
     session: Session = Depends(get_db),
-) -> list[ClosedPositionOut]:
+) -> dict[str, Any]:
     _get_trader_or_404(session, trader_id)
-    rows = list(
-        session.scalars(
-            select(ClosedPosition)
-            .where(ClosedPosition.trader_id == trader_id)
-            .order_by(ClosedPosition.closed_at_ms.desc())
-            .limit(limit)
-        ).all()
-    )
-    # Hide provisional snapshot_lifecycle rows that overlap an already-confirmed exchange record
-    confirmed = [c for c in rows if c.source != "snapshot_lifecycle"]
-    filtered: list[ClosedPosition] = []
-    for c in rows:
-        if c.source == "snapshot_lifecycle":
-            dup = any(
-                b.symbol == c.symbol
-                and b.position_side == c.position_side
-                and (b.opened_at_ms - 600_000) <= c.closed_at_ms <= (b.closed_at_ms + 600_000)
-                for b in confirmed
-            )
-            if dup:
-                continue
-        filtered.append(c)
-    return [closed_position_to_out(c) for c in filtered]
+    filters = [Position.trader_id == trader_id, Position.closed_at_ms > 0]
+    if cycle is not None:
+        filters.append(Position.round_start_ms == cycle)
+    total = session.scalar(select(func.count(Position.id)).where(*filters))
+    rows = session.scalars(select(Position).where(*filters).order_by(
+        Position.closed_at_ms.desc(), Position.id.desc(),
+    ).offset((page - 1) * page_size).limit(page_size))
+    return {"items": [closed_position_to_out(c) for c in rows], "total": total}
+
+
+@router.get("/{trader_id}/ledger")
+def get_ledger(
+    trader_id: str, timeline: bool = True, lifecycle: str | None = None, operation: str | None = None,
+    cycle: int | None = None, symbol: str | None = None, side: Literal["BUY", "SELL"] | None = None,
+    page: int = Query(default=1, ge=1), page_size: int = Query(default=30, ge=1, le=100),
+    _admin: AdminSession = Depends(require_admin), session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _get_trader_or_404(session, trader_id)
+    return ledger_page(session, trader_id, timeline=timeline, lifecycle=lifecycle, cycle=cycle, operation=operation,
+                       symbol=symbol, side=side, page=page, size=page_size)
+
+
+@router.get("/{trader_id}/rounds")
+def get_rounds(
+    trader_id: str, _admin: AdminSession = Depends(require_admin), session: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    return round_history(session, _get_trader_or_404(session, trader_id))
+
+
+@router.get("/{trader_id}/snapshots")
+def get_snapshots(
+    trader_id: str, cycle: int, page: int = Query(default=1, ge=1), page_size: int = Query(default=30, ge=1, le=100),
+    _admin: AdminSession = Depends(require_admin), session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _get_trader_or_404(session, trader_id)
+    return snapshot_history(session, trader_id, cycle, page, page_size)
 
 
 @router.get("/{trader_id}/orders", response_model=OrdersPageOut)
 def get_orders(
     trader_id: str,
+    unmatched: bool = False,
     symbol: str | None = Query(default=None),
     side: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
@@ -308,18 +284,18 @@ def get_orders(
     session: Session = Depends(get_db),
 ) -> OrdersPageOut:
     _get_trader_or_404(session, trader_id)
-    stmt = select(OrderRecord).where(OrderRecord.trader_id == trader_id)
-    count_stmt = select(func.count(OrderRecord.id)).where(OrderRecord.trader_id == trader_id)
+    matched = OrderRecord.id.in_(matched_order_ids(trader_id))
+    stmt = select(OrderRecord, matched).where(OrderRecord.trader_id == trader_id)
+    if unmatched:
+        stmt = stmt.where(~matched)
     if symbol and symbol.strip():
         sym_u = symbol.strip().upper()
         stmt = stmt.where(OrderRecord.symbol == sym_u)
-        count_stmt = count_stmt.where(OrderRecord.symbol == sym_u)
     if side and side.upper() in ("BUY", "SELL"):
         stmt = stmt.where(OrderRecord.side == side.upper())
-        count_stmt = count_stmt.where(OrderRecord.side == side.upper())
-    total = session.scalar(count_stmt) or 0
+    total = session.scalar(stmt.with_only_columns(func.count(OrderRecord.id))) or 0
     rows = list(
-        session.scalars(
+        session.execute(
             stmt.order_by(OrderRecord.order_update_time_ms.desc(), OrderRecord.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
@@ -334,7 +310,7 @@ def get_orders(
         ).all()
     )
     return OrdersPageOut(
-        items=[order_to_out(r) for r in rows],
+        items=[order_to_out(r, matched=bool(linked)) for r, linked in rows],
         total=total,
         page=page,
         page_size=page_size,

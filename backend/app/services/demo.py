@@ -4,27 +4,25 @@ import json
 import logging
 import random
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..db import immediate_transaction, now_ms
-from ..domain.types import d_str
 from ..models import (
-    ActivePosition,
-    ClosedPosition,
     CopyistLifecycle,
     DailyEquityCashflow,
     FeedEvent,
     NotificationTarget,
     OutboxTask,
+    Position,
     RiskHistory,
     RiskState,
     Trader,
     TransferRecord,
 )
+from .ledger import WINDOW_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +137,13 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     pnl_30d="9420.00",
                     roi_30d="94.20",
                     mdd_30d="18.40",
+                    performance_json=json.dumps({
+                        "7D": {"pnl": "-1120.50", "roi": "-9.34", "mdd": "11.20", "copierPnl": "-1820.00"},
+                        **{
+                            period: {"pnl": "9420.00", "roi": "94.20", "mdd": "18.40", "copierPnl": "18420.10"}
+                            for period in ("30D", "90D", "180D")
+                        },
+                    }),
                     win_rate_30d="68.50",
                     sync_status="healthy",
                     priority="S",
@@ -151,7 +156,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     last_trusted_at_ms=ts - 9_000,
                     last_event_at_ms=ts - 420_000,
                     copier_observation_start_ms=ts - 86_400_000 * 21,
-                    description="演示样本 · 双向持仓、浮亏大额转入单行去重与 15s 窗口合并展示。",
+                    description="演示样本 · 双向持仓、浮亏大额转入单行去重与 5 分钟窗口合并展示。",
                     created_at_ms=ts - 86_400_000 * 30,
                 ),
                 Trader(
@@ -174,6 +179,13 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     pnl_30d="14890.00",
                     roi_30d="38.60",
                     mdd_30d="9.20",
+                    performance_json=json.dumps({
+                        "7D": {"pnl": "3210.00", "roi": "7.10", "mdd": "3.40", "copierPnl": "6200.00"},
+                        **{
+                            period: {"pnl": "14890.00", "roi": "38.60", "mdd": "9.20", "copierPnl": "42100.00"}
+                            for period in ("30D", "90D", "180D")
+                        },
+                    }),
                     win_rate_30d="62.40",
                     sync_status="stale",
                     priority="A",
@@ -207,6 +219,13 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     pnl_30d="4120.00",
                     roi_30d="19.80",
                     mdd_30d="6.10",
+                    performance_json=json.dumps({
+                        "7D": {"pnl": "480.00", "roi": "1.96", "mdd": "1.80", "copierPnl": "920.00"},
+                        **{
+                            period: {"pnl": "4120.00", "roi": "19.80", "mdd": "6.10", "copierPnl": "6420.00"}
+                            for period in ("30D", "90D", "180D")
+                        },
+                    }),
                     win_rate_30d="71.00",
                     sync_status="paused",
                     paused=True,
@@ -226,7 +245,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
         session.flush()
         session.add_all(
             [
-                ActivePosition(
+                Position(
                     trader_id=t1_id,
                     symbol="SOXLUSDT",
                     position_side="LONG",
@@ -250,7 +269,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     mae_pnl="-29080",
                     mae_at_ms=ts - 3600_000 * 4,
                 ),
-                ActivePosition(
+                Position(
                     trader_id=t1_id,
                     symbol="BTCUSDT",
                     position_side="LONG",
@@ -274,7 +293,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     mae_pnl="-4520",
                     mae_at_ms=ts - 3600_000 * 11,
                 ),
-                ActivePosition(
+                Position(
                     trader_id=t2_id,
                     symbol="BTCUSDT",
                     position_side="LONG",
@@ -298,7 +317,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     mae_pnl="-756.00",
                     mae_at_ms=ts - 3600_000 * 2,
                 ),
-                ActivePosition(
+                Position(
                     trader_id=t2_id,
                     symbol="BTCUSDT",
                     position_side="SHORT",
@@ -322,7 +341,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     mae_pnl="-62.20",
                     mae_at_ms=ts - 3600_000 * 4,
                 ),
-                ActivePosition(
+                Position(
                     trader_id=t2_id,
                     symbol="ETHUSDT",
                     position_side="LONG",
@@ -346,7 +365,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     mae_pnl="-455.50",
                     mae_at_ms=ts - 3600_000 * 3,
                 ),
-                ActivePosition(
+                Position(
                     trader_id=t3_id,
                     symbol="SOLUSDT",
                     position_side="LONG",
@@ -426,8 +445,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                         amount=str(dep),
                         from_account="Fiat and Spot",
                         to_account="Lead Trading Account",
-                        equity_before=str(max(10000, bal - dep)),
-                        equity_ratio_pct=d_str(Decimal(dep) / Decimal(max(10000, bal - dep)) * Decimal(100), 1) if idx > 0 else None,
                         floating_pnl_at_time=fpnl,
                         in_position_flag=in_pos,
                         context_tags_json=json.dumps(tags, ensure_ascii=False),
@@ -448,8 +465,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                         amount=str(wd),
                         from_account="Lead Trading Account",
                         to_account="Fiat and Spot",
-                        equity_before=str(bal + wd),
-                        equity_ratio_pct=d_str(Decimal(wd) / Decimal(bal + wd) * Decimal(100), 1),
                         floating_pnl_at_time="12400",
                         in_position_flag=idx != len(nomal_curve) - 2,
                         context_tags_json=json.dumps(tags, ensure_ascii=False),
@@ -491,7 +506,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     amount="10000",
                     from_account="Fiat and Spot",
                     to_account="Lead Trading Account",
-                    equity_before="0",
                     floating_pnl_at_time="0",
                     in_position_flag=False,
                     context_tags_json=json.dumps(["初始建仓资金"], ensure_ascii=False),
@@ -506,8 +520,6 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     amount="1500",
                     from_account="Lead Trading Account",
                     to_account="Fiat and Spot",
-                    equity_before="13200",
-                    equity_ratio_pct="11.4",
                     floating_pnl_at_time="0",
                     in_position_flag=False,
                     context_tags_json=json.dumps(["全平后38m提走余款"], ensure_ascii=False),
@@ -522,8 +534,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                     amount="2000",
                     from_account="Fiat and Spot",
                     to_account="Lead Trading Account",
-                    equity_before="10000",
-                    equity_ratio_pct="20",
+                    principal_before="10000",
                     floating_pnl_at_time="-720",
                     in_position_flag=True,
                     context_tags_json=json.dumps(["持仓中补仓", "规则 v1"], ensure_ascii=False),
@@ -565,14 +576,15 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                 if opened_ms >= closed_ms:
                     opened_ms = closed_ms - 7200_000
                 session.add(
-                    ClosedPosition(
+                    Position(
+                        source="binance",
                         trader_id=t1_id,
                         lifecycle_id=f"demo-cp-n-{cp_idx}",
                         symbol=sym,
                         position_side=side,
                         leverage="15" if "SOXL" in sym or "KORU" in sym else "20",
                         isolated=False,
-                        avg_cost="100",
+                        entry_price="100",
                         avg_close_price="102",
                         max_open_interest="1000",
                         closed_volume="1450",
@@ -580,6 +592,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                         roi_pct=str(round(pnl_val / 2500.0, 1)),
                         opened_at_ms=opened_ms,
                         closed_at_ms=closed_ms,
+                        mfe_at_ms=closed_ms, mae_at_ms=closed_ms,
                         mfe_pct=str(mfe_pct),
                         mfe_pnl=str(round(mfe_pnl, 2)),
                         mae_pct=str(mae_pct),
@@ -638,10 +651,10 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                 primary_topic="risk",
                 matched_topics_json=json.dumps(["risk"]),
                 action="RISK_BREACH",
-                title="名义杠杆超限 11.2x",
-                summary="当前名义杠杆 11.2x，已越过触发线 5x（恢复线 4x）",
+                title="实际杠杆超限 11.2x",
+                summary="当前实际杠杆 11.2x，已越过触发线 5x（恢复线 4x）",
                 has_risk=True,
-                risk_reason="名义杠杆 11.2x ≥ 5x · 规则 v1",
+                risk_reason="实际杠杆 11.2x ≥ 5x · 规则 v1",
                 rule_version=1,
                 payload_json=json.dumps({"metric": "nominal_leverage", "value": "11.2", "trigger": "5", "recover": "4", "unit": "x"}),
                 evidence_json=json.dumps({"equity": "170420.50", "notional": "1908640.00", "positions": 2}),
@@ -656,9 +669,9 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                 matched_topics_json=json.dumps(["funds", "risk"]),
                 action="DEPOSIT",
                 title="转入 2,000 USDT",
-                summary="占划转前权益 20% · 当时持仓浮亏 -720 USDT",
+                summary="占划转前本金 20% · 当时持仓浮亏 -720 USDT",
                 has_risk=True,
-                risk_reason="浮亏时转入比例 20.0% ≥ 10.0% · 规则 v1",
+                risk_reason="浮亏时转入占划转前本金 20% ≥ 10.0% · 规则 v1",
                 rule_version=1,
                 payload_json=json.dumps(
                     {
@@ -666,7 +679,8 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                         "amount": "2000",
                         "coin": "USDT",
                         "equity_before": "10000",
-                        "equity_ratio_pct": "20.0",
+                        "principal_before": "10000",
+                        "principal_ratio_pct": "20",
                         "floating_pnl": "-720",
                         "context_tags": ["持仓中补仓"],
                     },
@@ -688,7 +702,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                 title="BTCUSDT 多 · 加仓",
                 summary="0.25 -> 0.45 BTC · 均价 91,420 USDT · 逆势摊平",
                 merge_count=10,
-                merge_window_seconds=15,
+                merge_window_seconds=WINDOW_SECONDS,
                 has_risk=False,
                 payload_json=json.dumps(
                     {
@@ -699,11 +713,11 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                         "avg_price": "91420",
                         "behavior_tag": "逆势摊平",
                         "merge_count": 10,
-                        "merge_window_seconds": 15,
+                        "merge_window_seconds": WINDOW_SECONDS,
                     },
                     ensure_ascii=False,
                 ),
-                evidence_json=json.dumps({"window_seconds": 15, "merged_fills": 10}),
+                evidence_json=json.dumps({"window_seconds": WINDOW_SECONDS, "merged_fills": 10}),
                 occurred_at_ms=ts - 900_000,
                 created_at_ms=ts - 885_000,
             ),
@@ -797,7 +811,7 @@ def seed_demo_if_empty(session: Session, settings: Settings) -> bool:
                 RiskHistory(
                     trader_id=t1_id,
                     rule_id="rule:nominal_leverage",
-                    rule_name="名义杠杆超限",
+                    rule_name="实际杠杆超限",
                     metric="nominal_leverage",
                     scope_key="portfolio",
                     transition="TRIGGERED",

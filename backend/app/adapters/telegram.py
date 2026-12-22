@@ -43,17 +43,32 @@ class TelegramAdapter:
             payload=payload,
             base_url=base_url,
         )
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
+        raw_edit = config.get("edit_message_id")
+        edit_id = raw_edit if raw_edit and raw_edit.isdigit() else None
+
+        async def _post(msg_id: str | None) -> httpx.Response:
+            method = "editMessageText" if msg_id else "sendMessage"
+            url = f"https://api.telegram.org/bot{token}/{method}"
             async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(
+                return await client.post(
                     url,
                     json={
                         "chat_id": destination,
+                        **({"message_id": int(msg_id)} if msg_id else {}),
                         "text": text,
                         "disable_web_page_preview": True,
                     },
                 )
+
+        try:
+            resp = await _post(edit_id)
+            if edit_id and resp.status_code == 400:
+                lower = resp.text.lower()
+                if "message is not modified" in lower:
+                    return DeliveryResult(receipt=f"tg:msg:{edit_id}")
+                if "can't be edited" in lower or "message to edit not found" in lower:
+                    edit_id = None
+                    resp = await _post(None)
         except httpx.HTTPError as exc:
             raise TransientDeliveryError(f"Telegram 网络异常 ({type(exc).__name__})") from exc
 
@@ -63,7 +78,7 @@ class TelegramAdapter:
             raise TransientDeliveryError(f"Telegram 临时失败 (HTTP {resp.status_code})")
         try:
             body = resp.json()
-            msg_id = body.get("result", {}).get("message_id")
+            msg_id = body.get("result", {}).get("message_id") or edit_id
             return DeliveryResult(receipt=f"tg:msg:{msg_id}" if msg_id else "tg:ok")
         except ValueError:
             return DeliveryResult(receipt="tg:ok")

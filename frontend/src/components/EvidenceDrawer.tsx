@@ -48,7 +48,7 @@ export function EvidenceDrawer({ event, onClose }: EvidenceDrawerProps) {
       <div className="p-4 space-y-4">
         <div className="flex flex-wrap items-center gap-1.5">
           {event.matched_topics.map((t) => (
-            <TopicBadge key={t} topic={t} dark />
+            <TopicBadge key={t} topic={t} recovered={event.action === 'RISK_RECOVERED'} dark />
           ))}
           <MergeChip count={event.merge_count} windowSeconds={event.merge_window_seconds} />
           {event.rule_version ? (
@@ -81,7 +81,7 @@ export function EvidenceDrawer({ event, onClose }: EvidenceDrawerProps) {
           </div>
           <div className="flex justify-between">
             <span className="text-[#A09D96]">去重规则</span>
-            <span className="text-[#FAF9F5]">同一目标至多投递 1 条</span>
+            <span className="text-[#FAF9F5]">同一事件合并更新</span>
           </div>
         </div>
 

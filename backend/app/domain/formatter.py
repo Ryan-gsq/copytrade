@@ -30,11 +30,6 @@ def format_event_numbers(text: str) -> str:
 def risk_summary(action: str, fields: dict[str, Any]) -> str:
     """Keep the same event-time numbers in the feed, Telegram and Web Push."""
     parts = []
-    if fields.get("portfolio_notional_pct") is not None:
-        parts.append(f"持仓名义占比 {fields['portfolio_notional_pct']}%")
-    if fields.get("nearest_symbol"):
-        side = "多" if fields["nearest_side"] == "LONG" else "空"
-        parts.append(f"距强平最近 {fields['nearest_symbol']} {side}")
     if fields.get("change_notional") is not None:
         labels: dict[str, str] = {
             EventAction.OPEN: "开仓名义",
@@ -48,17 +43,48 @@ def risk_summary(action: str, fields: dict[str, Any]) -> str:
             label += "估值"
         change = f"{label} {fields['change_notional']} U"
         if fields.get("change_notional_pct") is not None:
-            change += f"（{fields['change_notional_pct']}%）"
+            change += f"（占本金 {fields['change_notional_pct']}%）"
         parts.append(change)
     if fields.get("entry_notional_pct") is not None and action not in (EventAction.OPEN, EventAction.REVERSE):
-        label = "按当前权益估算" if fields.get("entry_pct_estimated") else "累计开仓占比"
-        parts.append(f"{label} {fields['entry_notional_pct']}%")
+        before = fields.get("before_entry_notional_pct")
+        prefix = f"{before}% → " if before is not None else ""
+        parts.append(f"持仓成本占本金 {prefix}{fields['entry_notional_pct']}%")
+    if fields.get("account_pnl_pct") is not None:
+        label = "平仓盈亏" if action == EventAction.CLOSE else "该仓浮盈亏"
+        parts.append(f"{label}占本金 {fields['account_pnl_pct']}%")
+    if fields.get("round_principal") is not None:
+        label = "本轮本金（估算）" if fields.get("principal_estimated") else "本轮本金"
+        parts.append(f"{label} {fields['round_principal']} U")
+    elif "round_principal" in fields:
+        parts.append("本轮本金待确认")
+    if fields.get("floating_pnl") is not None and fields.get("floating_pnl_pct") is not None:
+        parts.append(f"合计浮盈亏 {fields['floating_pnl']} U（占本金 {fields['floating_pnl_pct']}%）")
+    if fields.get("round_pnl_pct") is not None:
+        parts.append(f"本轮盈亏 {fields['round_pnl']} U（{fields['round_pnl_pct']}%）")
+    if fields.get("round_deposits") not in (None, "0"):
+        parts.append(f"累计追加 {fields['round_deposits']} U（{fields['deposit_count']} 笔）")
+    if fields.get("nominal_leverage") is not None and fields.get("metric") != "nominal_leverage":
+        before = fields.get("before_leverage")
+        prefix = f"{before}x → " if before is not None else ""
+        parts.append(f"实际杠杆 {prefix}{fields['nominal_leverage']}x")
+    if fields.get("margin_ratio_pct") is not None and fields.get("metric") != "margin_ratio_pct":
+        parts.append(f"保证金风险率 {fields['margin_ratio_pct']}%")
+    if fields.get("liquidation_buffer") is not None:
+        parts.append(f"强平缓冲 {fields['liquidation_buffer']} U")
+    for key, direction in (("liquidation_down_pct", "跌"), ("liquidation_up_pct", "涨")):
+        if fields.get(key) is not None:
+            before = fields.get("before_down_pct" if direction == "跌" else "before_up_pct")
+            prefix = f"{before}% → " if before is not None else ""
+            parts.append(f"组合齐{direction} {prefix}{fields[key]}% 预估强平")
+    if fields.get("portfolio_liquidation_reason") and not fields.get("liquidation_reason"):
+        parts.append(f"组合预估强平 —（{fields['portfolio_liquidation_reason']}）")
+    if fields.get("nearest_symbol"):
+        side = "多" if fields["nearest_side"] == "LONG" else "空"
+        parts.append(f"单仓距强平最近 {fields['nearest_symbol']} {side}")
     if fields.get("liquidation_price") is not None:
         parts.append(f"全仓预估强平 {fields['liquidation_price']}（距 {fields['liquidation_distance_pct']}%）")
     elif fields.get("liquidation_reason"):
         parts.append(f"全仓预估强平 —（{fields['liquidation_reason']}）")
-    if fields.get("account_pnl_pct") is not None:
-        parts.append(f"盈亏占账户 {fields['account_pnl_pct']}%")
     return " · ".join(parts)
 
 
@@ -78,7 +104,12 @@ def format_telegram_message(
     topic_label = {"position": "仓位变动", "funds": "资金划转", "risk": "风险提醒"}.get(primary_topic, "动态")
     lines = [summary]
     if payload.get("merge_count", 1) > 1:
-        lines.append(f"窗口合并：{payload['merge_count']} 笔 · {payload.get('merge_window_seconds', 15)}s")
+        win = payload.get("merge_window_seconds")
+        win_txt = (
+            f" · {win // 60} 分钟" if isinstance(win, int) and win >= 60
+            else f" · {win} 秒" if isinstance(win, int) and win > 0 else ""
+        )
+        lines.append(f"窗口合并 {payload['merge_count']} 笔{win_txt}")
     if payload.get("account_equity") is not None:
         lines.append(f"参考权益 {payload['account_equity']} USDT")
     elif payload.get("symbol"):
@@ -87,13 +118,6 @@ def format_telegram_message(
         qty_a = payload.get("qty_after")
         if qty_b is not None and qty_a is not None:
             lines.append(f"合约：{payload['symbol']} {side_cn} | 数量：{qty_b} -> {qty_a}")
-    if payload.get("amount"):
-        coin = payload.get("coin", "USDT")
-        ratio = payload.get("equity_ratio_pct")
-        extra = f"（占划转前权益 {ratio}%）" if ratio else ""
-        lines.append(f"金额：{payload['amount']} {coin}{extra}")
-    if payload.get("floating_pnl") is not None:
-        lines.append(f"当时浮盈亏：{payload['floating_pnl']} USDT")
     if has_risk and risk_reason:
         lines.append(f"风险提醒：{risk_reason}")
     body = format_event_numbers("\n".join(lines))
@@ -119,8 +143,8 @@ def format_webpush_payload(
     if has_risk and risk_reason and primary_topic != "risk":
         body = f"{summary} | {risk_reason}"
     body = format_event_numbers(body)
-    if len(body) > 220:
-        body = body[:217] + "..."
+    if len(body) > 640:
+        body = body[:637] + "..."
     prefix = "风险 · " if has_risk else ""
     data = {
         "title": f"{prefix}{trader_name} · {title}",

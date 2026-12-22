@@ -8,10 +8,9 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from alembic import command
 from app.adapters.binance import BinanceAdapter
 from app.adapters.market_ws import MarkPriceCache
 from app.config import Settings
@@ -19,13 +18,13 @@ from app.db import create_db_engine, create_session_factory, immediate_transacti
 from app.domain.identity import PortfolioKey
 from app.domain.types import PositionSnapshotItem, TransferFact
 from app.main import create_app
-from app.models import ActivePosition, ClosedPosition, FeedEvent, OrderRecord, ProxyNode, RiskState, Trader
+from app.models import FeedEvent, OrderRecord, Position, ProxyNode, Trader
 from app.ports.exchange import RateLimitError, RegionBlockedError
 from app.services.bootstrap import ensure_bootstrap
 from app.services.collector import CollectorService
 from app.services.ingest import ingest_position_snapshot
 from app.services.proxy import candidate_proxies_global, record_proxy_failure
-from app.storage.migrations import adopt_and_upgrade, make_alembic_config
+from app.storage.migrations import adopt_and_upgrade
 from app.storage.progress import advance_sync_state
 
 
@@ -226,14 +225,14 @@ async def test_empty_position_snapshot_requires_two_polls_and_bounded_orders(
         s.flush()
         # Seed old closed symbol + active symbol orders for bounded query test
         s.add(
-            ClosedPosition(
+            Position(
+                source="binance",
                 trader_id="binance:9003",
                 lifecycle_id="bn:old:0",
                 symbol="OLDUSDT",
                 position_side="LONG",
                 opened_at_ms=1_000,
                 closed_at_ms=2_000,
-                source="binance",
             )
         )
         s.add_all(
@@ -312,80 +311,48 @@ async def test_empty_position_snapshot_requires_two_polls_and_bounded_orders(
     # 1st empty poll keeps position and emits NO CLOSE event
     assert await collector._sync_positions("binance:9002", "9002", pos_show=True, historical=False)
     with session_factory() as s:
-        assert len(s.scalars(select(ActivePosition).where(ActivePosition.trader_id == "binance:9002")).all()) == 1
+        assert len(s.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == "binance:9002")).all()) == 1
         assert s.scalars(select(FeedEvent).where(FeedEvent.trader_id == "binance:9002")).all() == []
 
     # 2nd consecutive empty poll confirms close
     assert await collector._sync_positions("binance:9002", "9002", pos_show=True, historical=False)
     with session_factory() as s:
-        assert s.scalars(select(ActivePosition).where(ActivePosition.trader_id == "binance:9002")).all() == []
+        assert s.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == "binance:9002")).all() == []
         evs = list(s.scalars(select(FeedEvent).where(FeedEvent.trader_id == "binance:9002")).all())
-        assert [e.action for e in evs] == ["CLOSE"]
+        assert [e.action for e in evs] == ["CLOSE", "RISK_RECOVERED"]
 
     # Hidden trader bounded query skips OLDUSDT and reconstructs BTCUSDT accurately
     assert await collector._sync_positions("binance:9003", "9003", pos_show=False, historical=True)
     with session_factory() as s:
-        rows = list(s.scalars(select(ActivePosition).where(ActivePosition.trader_id == "binance:9003")).all())
+        rows = list(s.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == "binance:9003")).all())
         assert [(r.symbol, r.quantity) for r in rows] == [("BTCUSDT", "1")]
 
 
-def test_migration_0005_to_0007_clears_stale_drawdown_state_and_drops_dead_tables(tmp_path: Path) -> None:
+def test_fresh_bootstrap_seeds_open_position_loss_rule_and_triggers(tmp_path: Path) -> None:
     db_file = tmp_path / "mig.sqlite3"
     cfg = Settings(database_path=str(db_file), secret_key="mig-test-key", auto_migrate=False)
     eng = create_db_engine(cfg)
     try:
-        with eng.connect() as conn:
-            acfg = make_alembic_config()
-            acfg.attributes["connection"] = conn
-            command.upgrade(acfg, "0005_position_risk")
-            conn.commit()
-        with eng.begin() as conn:
-            conn.execute(
-                text(
-                    "INSERT INTO proxy_nodes (id, name, protocol, enabled, is_builtin, status, consecutive_failures, created_at_ms) "
-                    "VALUES ('DIRECT', 'DIRECT', 'DIRECT', 1, 1, 'online', 0, 1000)"
-                )
-            )
-            conn.execute(
-                text(
-                    "INSERT INTO traders (id, exchange, portfolio_id, nickname, portfolio_type, position_show, close_lead_count, "
-                    "profit_sharing_rate, sign_tradfi, margin_balance, estimated_balance, copy_aum, copier_pnl, "
-                    "current_copy_count, max_copy_count, total_copy_count, pnl_7d, pnl_30d, roi_30d, mdd_30d, win_rate_30d, "
-                    "sync_status, paused, muted, priority, poll_interval_seconds, primary_proxy_id, fallback_proxy_ids_json, "
-                    "active_proxy_name, sync_started_at_ms, initial_sync_done, last_position_poll_ms, last_order_poll_ms, "
-                    "last_transfer_poll_ms, last_detail_poll_ms, last_copier_poll_ms, config_version, created_at_ms) "
-                    "VALUES ('binance:555', 'binance', '555', 'OldTrader', 'PUBLIC', 1, 0, '10', 0, '10000', '10000', '0', '0', "
-                    "0, 0, 0, '0', '0', '0', '0', '0', 'healthy', 0, 0, 'A', 15, 'DIRECT', '[]', 'DIRECT', 1000, 1, 0, 0, 0, 0, 0, 1, 1000)"
-                )
-            )
-            conn.execute(
-                text(
-                    "INSERT INTO risk_rules (id, trader_id, metric, name, description, unit, comparator, trigger_value, recover_value, enabled, version, updated_at_ms) "
-                    "VALUES ('rule:drawdown_pct', NULL, 'drawdown_pct', '真实回撤超限', 'old', '%', 'gte', '20', '12', 1, 1, 1000)"
-                )
-            )
-            conn.execute(
-                text(
-                    "INSERT INTO risk_states (trader_id, rule_id, scope_key, triggered, last_value, last_transition_at_ms, rule_version) "
-                    "VALUES ('binance:555', 'rule:drawdown_pct', 'portfolio', 1, '93.93', 1000, 1)"
-                )
-            )
-            conn.execute(
-                text(
-                    "INSERT INTO copyist_snapshots (trader_id, captured_at_ms, copy_portfolio_id, nickname, margin_balance, total_pnl, total_roi_pct, entry_time_ms) "
-                    "VALUES ('binance:555', 1000, 'c1', 'u1', '100', '0', '0', 1000)"
-                )
-            )
-
         rep = adopt_and_upgrade(eng)
-        assert rep.current_revision == "0007_audit_cleanup"
+        assert rep.current_revision == "0001_initial"
 
         sf = create_session_factory(eng)
         with sf() as s:
             ensure_bootstrap(s, cfg)
-            # Stale triggered state from drawdown_pct must be gone
-            assert s.scalars(select(RiskState).where(RiskState.trader_id == "binance:555")).all() == []
-            # Fresh 25% floating loss triggers cleanly instead of being suppressed
+            with immediate_transaction(s):
+                s.add(
+                    Trader(
+                        id="binance:555",
+                        portfolio_id="555",
+                        nickname="FreshTrader",
+                        margin_balance="10000",
+                        estimated_balance="10000",
+                        sync_status="healthy",
+                        sync_started_at_ms=1_000,
+                        initial_sync_done=True,
+                        created_at_ms=1_000,
+                    )
+                )
             ingest_position_snapshot(
                 s,
                 trader_id="binance:555",

@@ -34,7 +34,10 @@ export function StatusPill({ status, lastTrustedAt, progress }: { status: SyncSt
   );
 }
 
-export function TopicBadge({ topic, dark = false }: { topic: Topic | string; dark?: boolean }) {
+export function TopicBadge({ topic, dark = false, recovered }: { topic: Topic | string; dark?: boolean; recovered?: boolean }) {
+  if (topic === 'risk' && recovered) {
+    return <span className="rounded-full bg-[#E4F5EE] border border-[#B8E3D3] px-2 py-0.5 text-[11px] font-medium text-[#1D7455]">风险恢复</span>;
+  }
   if (topic === 'risk') {
     return (
       <span
@@ -78,7 +81,7 @@ export function MergeChip({ count, windowSeconds }: { count: number; windowSecon
   if (count <= 1) return null;
   return (
     <span className="num inline-flex items-center rounded-[6px] bg-[#F5F0E8] border border-[#E6DFD8] px-1.5 py-0.5 text-[11px] text-[#6C6A64] whitespace-nowrap">
-      合并 {count} 笔 · {windowSeconds ?? 15}s
+      合并 {count} 笔 {windowSeconds ? (windowSeconds >= 60 ? `· ${Math.round(windowSeconds / 60)} 分钟` : `· ${windowSeconds} 秒`) : ''}
     </span>
   );
 }

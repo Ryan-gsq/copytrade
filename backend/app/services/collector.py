@@ -16,15 +16,13 @@ from ..adapters.market_ws import MarkPriceCache
 from ..config import Settings
 from ..db import immediate_transaction, now_ms
 from ..domain.analytics import PERFORMANCE_DAYS
-from ..domain.engine import compute_mfe_capture_ratio
 from ..domain.identity import is_demo_trader_id
 from ..domain.replay import reconstruct_hidden_positions
-from ..domain.types import HUNDRED, ZERO, d_str, to_decimal
+from ..domain.types import ZERO, d_str, to_decimal
 from ..models import (
-    ActivePosition,
-    ClosedPosition,
     MaintenanceSchedule,
     OrderRecord,
+    Position,
     Trader,
     TransferRecord,
 )
@@ -53,7 +51,18 @@ from .ingest import (
     ingest_copyist_snapshot,
     ingest_position_snapshot,
     ingest_transfers,
+    replay_history,
+    update_close_event,
 )
+from .ledger import (
+    order_facts,
+    pending_close,
+    prune_old_poll_snapshots,
+    rebuild_operations,
+    reconcile_report,
+    record_snapshot,
+)
+from .position_risk import refresh_transfer_principals
 from .proxy import ResolvedProxy, candidate_proxies_for_trader, record_proxy_failure, record_proxy_success
 
 logger = logging.getLogger(__name__)
@@ -182,12 +191,12 @@ class CollectorService:
             pos_show, _ = await self._sync_detail_and_chart(trader_id, portfolio_id)
         if due_order:
             await self._sync_orders(trader_id, portfolio_id, max_pages=2, head_only=True)
-        if due_pos or (not pos_show and due_order):
-            await self._sync_positions(trader_id, portfolio_id, pos_show=pos_show, historical=False)
         if due_transfer:
             # Sync confirmed closed positions BEFORE transfers so overlap & mins_since_close are fresh
             await self._sync_position_history(trader_id, portfolio_id, max_pages=3)
             await self._sync_transfers(trader_id, portfolio_id, max_pages=3, historical=False)
+        if due_pos or due_order:
+            await self._sync_positions(trader_id, portfolio_id, pos_show=pos_show, historical=False)
         if force:
             with self._sf() as session, immediate_transaction(session):
                 t = session.get(Trader, trader_id)
@@ -242,6 +251,10 @@ class CollectorService:
             self._set_progress(trader_id, "回补完整出入金")
             await self._sync_transfers(trader_id, portfolio_id, max_pages=10, historical=False)
 
+            with self._sf() as session, immediate_transaction(session):
+                trader = session.get(Trader, trader_id)
+                if trader:
+                    rebuild_operations(session, trader)
             self._set_progress(trader_id, "拉取跟单者快照")
             await self._sync_copiers(trader_id, portfolio_id)
 
@@ -357,6 +370,10 @@ class CollectorService:
                 default=str,
             )
             t.last_detail_poll_ms = ts
+            record_snapshot(session, t, ts, "balance", str(ts), {
+                "estimated_balance": t.margin_balance, "source": "marginBalance",
+            }, estimated=False)
+            prune_old_poll_snapshots(session, trader_id)
             advance_sync_state(session, trader_id, "detail", "live", at_ms=ts)
             if has_chart:
                 mark_projection_dirty(session, trader_id, "daily_equity")
@@ -392,20 +409,7 @@ class CollectorService:
             .where(OrderRecord.trader_id == trader_id, or_(*conds))
             .order_by(OrderRecord.order_update_time_ms.asc(), OrderRecord.id.asc())
         ).all()
-        return [
-            {
-                "id": o.id,
-                "symbol": o.symbol,
-                "side": o.side,
-                "position_side": o.position_side,
-                "executed_qty": o.executed_qty,
-                "avg_price": o.avg_price,
-                "realized_pnl": o.realized_pnl,
-                "order_time_ms": o.order_time_ms,
-                "order_update_time_ms": o.order_update_time_ms,
-            }
-            for o in rows
-        ]
+        return order_facts(list(rows))
 
     async def _sync_positions(self, trader_id: str, portfolio_id: str, *, pos_show: bool, historical: bool) -> bool:
         await self._refresh_maintenance_schedules(trader_id)
@@ -422,7 +426,7 @@ class CollectorService:
                 if not items and not historical:
                     with self._sf() as session:
                         prev_count = session.scalar(
-                            select(func.count(ActivePosition.id)).where(ActivePosition.trader_id == trader_id)
+                            select(func.count(Position.id)).where(Position.closed_at_ms == 0, Position.trader_id == trader_id)
                         ) or 0
                         st = get_sync_state(session, trader_id, "positions", "live")
                         streak = st.empty_streak if st is not None else 0
@@ -451,7 +455,7 @@ class CollectorService:
                         else [None]
                     )
                     active_rows = list(
-                        session.scalars(select(ActivePosition).where(ActivePosition.trader_id == trader_id)).all()
+                        session.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == trader_id)).all()
                     )
                     active_symbols = {p.symbol.upper() for p in active_rows}
                     active_opened: dict[str, int] = {}
@@ -461,9 +465,9 @@ class CollectorService:
 
                     closed_rows = list(
                         session.scalars(
-                            select(ClosedPosition).where(
-                                ClosedPosition.trader_id == trader_id,
-                                ClosedPosition.source != "snapshot_lifecycle",
+                            select(Position).where(
+                                Position.trader_id == trader_id,
+                                Position.closed_at_ms > 0, Position.source.like("binance%"),
                             )
                         ).all()
                     )
@@ -483,6 +487,15 @@ class CollectorService:
                         if lv > ZERO:
                             last_lev_sym[su] = lv
 
+                    for active in active_rows:
+                        report = pending_close(session, active)
+                        if report:
+                            symbol, side = active.symbol, active.position_side
+                            closed = int(report["closed"])
+                            last_closed_sym[symbol] = max(last_closed_sym.get(symbol, 0), closed)
+                            last_closed_key[symbol, side] = max(last_closed_key.get((symbol, side), 0), closed)
+                            closed_windows_sym[symbol].append((int(report["opened"]), closed, side))
+                            closed_windows_sym[symbol].sort(key=lambda window: window[1])
                     pos_cursor = get_backfill_cursor(session, trader_id, "positions", "live") or {}
                     last_order_id = int(pos_cursor.get("order_id") or 0)
                     orders_complete = is_stream_complete(session, trader_id, "orders", "backfill")
@@ -591,7 +604,6 @@ class CollectorService:
                     one_way_symbols=one_way,
                     at_ms=ts,
                     historical=historical,
-                    merge_window_seconds=self._settings.merge_window_seconds,
                     replay_orders=orders_dicts,
                     evaluate_risk=eval_risk,
                     untrusted_symbols=untrusted_syms,
@@ -607,7 +619,6 @@ class CollectorService:
     async def _sync_transfers(self, trader_id: str, portfolio_id: str, *, max_pages: int, historical: bool) -> None:
         all_facts = []
         seen_counts: dict[str, int] = defaultdict(int)
-        total_inserted = 0
         try:
             with self._sf() as session:
                 existing_count = session.scalar(
@@ -626,16 +637,17 @@ class CollectorService:
                 all_facts.extend(facts)
                 if not historical and existing_count > 0:
                     with self._sf() as session:
-                        page_ins = ingest_transfers(session, trader_id=trader_id, facts=facts, historical=False)
-                        total_inserted += page_ins
-                    if page_ins == 0:
+                        known = set(session.scalars(select(TransferRecord.source_id).where(
+                            TransferRecord.trader_id == trader_id,
+                            TransferRecord.source_id.in_([f.source_id for f in facts]),
+                        )))
+                    if all(f.source_id in known for f in facts):
                         break
                 if len(all_facts) >= total:
                     break
                 await asyncio.sleep(0.4)
             with self._sf() as session:
-                if historical or existing_count == 0:
-                    total_inserted = ingest_transfers(session, trader_id=trader_id, facts=all_facts, historical=historical)
+                total_inserted = ingest_transfers(session, trader_id=trader_id, facts=all_facts, historical=historical)
                 with immediate_transaction(session):
                     t = session.get(Trader, trader_id)
                     if t is not None:
@@ -677,6 +689,8 @@ class CollectorService:
         def _ingest_rows(session: Session, rows: list[dict[str, Any]]) -> int:
             nonlocal min_ut, max_ut
             inserted = 0
+            trader = session.get(Trader, trader_id)
+            historical_pnl = ZERO
             for r in rows:
                 if not isinstance(r, dict):
                     continue
@@ -712,10 +726,10 @@ class CollectorService:
                         "side": side,
                         "position_side": pos_side,
                         "order_type": otype,
-                        "executed_qty": d_str(qty, 8) or "0",
-                        "avg_price": d_str(price, 8) or "0",
-                        "quote_value": d_str(qty * price, 2) or "0",
-                        "realized_pnl": d_str(pnl, 4) or "0",
+                        "executed_qty": d_str(qty) or "0",
+                        "avg_price": d_str(price) or "0",
+                        "quote_value": d_str(qty * price) or "0",
+                        "realized_pnl": d_str(pnl) or "0",
                         "order_time_ms": ot if ot > 0 else ut,
                         "order_update_time_ms": ut,
                     },
@@ -723,6 +737,14 @@ class CollectorService:
                 ).returning(OrderRecord.id)
                 if session.execute(stmt).first() is not None:
                     inserted += 1
+                    if (
+                        trader and trader.current_round and trader.current_round.estimated_at_ms is not None
+                        and trader.current_round.started_at_ms <= ut <= trader.current_round.estimated_at_ms
+                    ):
+                        historical_pnl += pnl
+            if trader and trader.current_round and historical_pnl:
+                trader.current_round.opening_balance = d_str(to_decimal(trader.current_round.opening_balance) - historical_pnl)
+                refresh_transfer_principals(session, trader)
             return inserted
 
         pages_used = 0
@@ -824,6 +846,8 @@ class CollectorService:
                     )
                 if total_inserted > 0:
                     mark_projection_dirty(session, trader_id, "transfer_context", from_ms=min_ut)
+                    if t and t.initial_sync_done and not head_only:
+                        replay_history(session, t)
         except RateLimitError as exc:
             logger.debug("Order history rate-limited for %s: %s", trader_id, exc)
             ts_done = now_ms()
@@ -854,74 +878,20 @@ class CollectorService:
                     break
                 inserted_in_page = 0
                 with self._sf() as session, immediate_transaction(session):
-                    if session.get(Trader, trader_id) is None:
+                    trader = session.get(Trader, trader_id)
+                    if trader is None:
                         return
+                    revised = []
                     for r in rows:
-                        if str(r.get("status") or "").lower() != "all closed":
-                            continue
-                        pos_id = str(r.get("positionId") or r.get("id") or "")
-                        idx = str(r.get("index") or "0")
-                        if not pos_id:
-                            continue
-                        lc_id = f"bn:{pos_id}:{idx}"
-                        opened = int(r.get("opened") or 0)
-                        closed = int(r.get("closed") or r.get("updateTime") or 0)
-                        if opened <= 0 or closed <= 0:
-                            continue
-                        sym = str(r.get("symbol") or "").upper()
-                        side = "SHORT" if str(r.get("side") or "").upper() == "SHORT" else "LONG"
-                        realized = to_decimal(r.get("closingPnl"))
-                        roi_dec = to_decimal(r.get("roi")) * HUNDRED
-                        stmt = insert_or_ignore(
-                            session,
-                            ClosedPosition,
-                            values={
-                                "trader_id": trader_id,
-                                "lifecycle_id": lc_id,
-                                "symbol": sym,
-                                "position_side": side,
-                                "leverage": d_str(to_decimal(r.get("leverage"), Decimal("1"))) or "1",
-                                "isolated": str(r.get("isolated") or "").lower() == "isolated",
-                                "avg_cost": d_str(to_decimal(r.get("avgCost")), 8) or "0",
-                                "avg_close_price": d_str(to_decimal(r.get("avgClosePrice")), 8) or "0",
-                                "max_open_interest": d_str(to_decimal(r.get("maxOpenInterest")), 8) or "0",
-                                "closed_volume": d_str(to_decimal(r.get("closedVolume")), 8) or "0",
-                                "realized_pnl": d_str(realized, 4) or "0",
-                                "roi_pct": d_str(roi_dec, 2) or "0",
-                                "opened_at_ms": opened,
-                                "closed_at_ms": closed,
-                                "source": "binance",
-                            },
-                            index_elements=["trader_id", "lifecycle_id"],
-                        ).returning(ClosedPosition.id)
-                        new_id = session.scalar(stmt)
-                        if new_id is not None:
+                        position, changed = reconcile_report(session, trader_id, r)
+                        if changed:
                             inserted_in_page += 1
-                            provisional = list(
-                                session.scalars(
-                                    select(ClosedPosition).where(
-                                        ClosedPosition.trader_id == trader_id,
-                                        ClosedPosition.source == "snapshot_lifecycle",
-                                        ClosedPosition.symbol == sym,
-                                        ClosedPosition.position_side == side,
-                                        ClosedPosition.closed_at_ms >= opened - 600_000,
-                                        ClosedPosition.closed_at_ms <= closed + 600_000,
-                                    )
-                                ).all()
-                            )
-                            if provisional:
-                                new_row = session.get(ClosedPosition, new_id)
-                                for prov in provisional:
-                                    if new_row is not None and new_row.mfe_pct is None and prov.mfe_pct is not None:
-                                        new_row.mfe_pct = prov.mfe_pct
-                                        new_row.mfe_pnl = prov.mfe_pnl
-                                        new_row.mae_pct = prov.mae_pct
-                                        new_row.mae_pnl = prov.mae_pnl
-                                        if prov.mfe_pnl is not None:
-                                            new_row.mfe_capture_ratio = d_str(
-                                                compute_mfe_capture_ratio(realized, to_decimal(prov.mfe_pnl)), 4
-                                            )
-                                    session.delete(prov)
+                        if position is not None and changed:
+                            revised.append(position)
+                    if revised and trader.initial_sync_done:
+                        replay_history(session, trader, {p.symbol for p in revised})
+                        for position in revised:
+                            update_close_event(session, trader, position)
                 total_inserted += inserted_in_page
                 if len(rows) < 100 or page * 100 >= total or (page > 1 and inserted_in_page == 0):
                     break

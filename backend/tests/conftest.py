@@ -23,7 +23,6 @@ def tmp_settings(tmp_path: Path) -> Settings:
         database_path=str(tmp_path / "test.sqlite3"),
         seed_demo=False,
         enable_market_ws=False,
-        merge_window_seconds=15,
     )
 
 

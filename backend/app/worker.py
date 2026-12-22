@@ -10,11 +10,10 @@ from sqlalchemy import select
 
 from .config import get_settings
 from .db import immediate_transaction, now_ms
-from .models import ActivePosition, Trader, WorkerHeartbeat
+from .models import Position, Trader, WorkerHeartbeat
 from .security import configure_logging
 from .services.bootstrap import ensure_bootstrap
 from .services.collector import CollectorService
-from .services.ingest import flush_due_merge_windows
 from .services.outbox import OutboxDispatcher
 from .services.proxy import candidate_proxies_global
 from .wiring import build_channel_adapters, build_runtime
@@ -109,11 +108,9 @@ async def run_worker() -> None:
             except TimeoutError:
                 pass
 
-    async def _outbox_and_merge_loop() -> None:
+    async def _outbox_loop() -> None:
         while not stop_event.is_set():
             try:
-                with sf() as session:
-                    flush_due_merge_windows(session)
                 while not stop_event.is_set():
                     handled = await dispatcher.dispatch_one()
                     if not handled:
@@ -152,8 +149,8 @@ async def run_worker() -> None:
                     with sf() as session:
                         active_syms = list(
                             session.scalars(
-                                select(ActivePosition.symbol)
-                                .join(Trader, Trader.id == ActivePosition.trader_id)
+                                select(Position.symbol).where(Position.closed_at_ms == 0)
+                                .join(Trader, Trader.id == Position.trader_id)
                                 .where(Trader.paused.is_(False))
                                 .distinct()
                             ).all()
@@ -174,7 +171,7 @@ async def run_worker() -> None:
     tasks = [
         asyncio.create_task(_live_poll_loop(), name="live-poll"),
         asyncio.create_task(_backfill_loop(), name="backfill"),
-        asyncio.create_task(_outbox_and_merge_loop(), name="outbox"),
+        asyncio.create_task(_outbox_loop(), name="outbox"),
         asyncio.create_task(_heartbeat_loop(), name="heartbeat"),
         asyncio.create_task(_peak_sync_loop(), name="peak-sync"),
     ]

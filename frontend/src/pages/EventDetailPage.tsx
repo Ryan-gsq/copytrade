@@ -1,9 +1,10 @@
 import { Link, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, ArrowRight, Send, Smartphone } from 'lucide-react';
+import { LedgerRows } from '../components/trader/TradeRecordsSection';
 import { api } from '../api/client';
 import { DeliveryStatusPill, DirectionBadge, MergeChip, TopicBadge } from '../components/Badges';
-import { fmtDecimal, fmtPct, fmtPrice, fmtQty, fmtUsd, fmtUtc8, getTzLabel, pnlColor, toNum } from '../lib/format';
+import { fmtDecimal, fmtLeverage, fmtPct, fmtPrice, fmtQty, fmtUsd, fmtUtc8, getTzLabel, pnlColor, toNum } from '../lib/format';
 
 export function EventDetailPage() {
   const { id = '' } = useParams();
@@ -13,6 +14,13 @@ export function EventDetailPage() {
     queryKey: ['event-landing', decodedId],
     queryFn: () => api.getEventLanding(decodedId),
     enabled: Boolean(decodedId),
+  });
+
+  const operation = data?.event.payload.operation_id;
+  const { data: history } = useQuery({
+    queryKey: ['ledger', data?.event.trader_id, 'event', operation],
+    queryFn: () => api.getLedger(data!.event.trader_id, { operation: String(operation), timeline: 'false' }),
+    enabled: Boolean(data?.trader && operation),
   });
 
   if (isLoading) {
@@ -53,7 +61,7 @@ export function EventDetailPage() {
       <div className={`surface-card p-5 ${event.has_risk ? 'border-l-[3px] border-l-[#D48A1E]' : ''}`}>
         <div className="flex flex-wrap items-center gap-1.5">
           {event.matched_topics.map((t) => (
-            <TopicBadge key={t} topic={t} />
+            <TopicBadge key={t} topic={t} recovered={event.action === 'RISK_RECOVERED'} />
           ))}
           <MergeChip count={event.merge_count} windowSeconds={event.merge_window_seconds} />
           {event.rule_version ? (
@@ -82,9 +90,9 @@ export function EventDetailPage() {
                 {String(payload.direction) === 'DEPOSIT' ? '+' : '-'}
                 {fmtQty(String(payload.amount))} {String(payload.coin || 'USDT')}
               </div>
-              {payload.equity_before ? (
+              {payload.principal_before ? (
                 <div className="num text-[12px] text-[#6C6A64]">
-                  划转前权益 {fmtUsd(String(payload.equity_before))}
+                  划转前本金 {fmtUsd(String(payload.principal_before))}
                 </div>
               ) : null}
               {payload.floating_pnl != null ? (
@@ -100,7 +108,7 @@ export function EventDetailPage() {
                 数量 {fmtQty(String(payload.qty_before ?? '0'))} → {fmtQty(String(payload.qty_after ?? '0'))}
               </div>
               <div className="num text-[12px] text-[#6C6A64]">
-                {event.action === 'CLOSE' ? '参考价' : '均价'} {fmtPrice(String(payload.avg_price ?? ''))}
+                {payload.reference_price ? '参考价' : payload.source === 'snapshot' ? '推算均价' : '成交均价'} {fmtPrice(String(payload.avg_price ?? ''))}
               </div>
               {payload.account_equity != null && (
                 <div className="num text-[12px] text-[#6C6A64]">参考权益 {fmtUsd(String(payload.account_equity))}</div>
@@ -117,6 +125,11 @@ export function EventDetailPage() {
               </div>
             </div>
           )}
+          {payload.round_principal != null && (
+            <div className="num mt-1 text-[12px] text-[#6C6A64]">
+              本轮本金{payload.principal_estimated ? '（估算）' : ''} {fmtUsd(String(payload.round_principal))}
+            </div>
+          )}
         </div>
 
         <div className="surface-card p-4">
@@ -124,13 +137,16 @@ export function EventDetailPage() {
           {trader ? (
             <div className="mt-2 space-y-1">
               <div className="num text-[18px] font-medium text-[#141413]">
-                {fmtUsd(trader.estimated_balance, { compact: true })}
-              </div>
-              <div className={`num text-[12px] ${pnlColor(trader.floating_pnl)}`}>
-                当前浮盈亏 {fmtUsd(trader.floating_pnl, { signed: true })}
+                权益 {fmtUsd(trader.estimated_balance, { compact: true })}
               </div>
               <div className="num text-[12px] text-[#6C6A64]">
-                当前名义占比 {fmtPct(toNum(trader.nominal_leverage) * 100)} · {trader.active_position_count} 仓
+                本轮本金{trader.principal_estimated ? '（估算）' : ''} {fmtUsd(trader.round_principal)}
+              </div>
+              <div className={`num text-[12px] ${pnlColor(trader.floating_pnl)}`}>
+                当前浮盈亏 {fmtUsd(trader.floating_pnl, { signed: true })} · 占本金 {fmtPct(trader.floating_pnl_pct, { signed: true, decimals: 2 })}
+              </div>
+              <div className="num text-[12px] text-[#6C6A64]">
+                实际杠杆 {fmtLeverage(trader.nominal_leverage)} · {trader.active_position_count} 仓
               </div>
             </div>
           ) : (
@@ -138,6 +154,13 @@ export function EventDetailPage() {
           )}
         </div>
       </div>
+
+      {history && history.items.length > 0 && (
+        <section className="surface-card overflow-hidden">
+          <h2 className="px-4 py-3 bg-[#F5F0E8] text-[14px]">本次操作与原始成交</h2>
+          <LedgerRows items={history.items} expanded />
+        </section>
+      )}
 
       {/* Recent Cashflow Profile Strip (per DESIGN.md) */}
       <div className="surface-card p-4">
@@ -195,7 +218,7 @@ export function EventDetailPage() {
                   <div>
                     <div className="num font-medium text-[#141413]">{p.symbol}</div>
                     <div className="num text-[11px] text-[#8E8B82]">
-                      {fmtQty(p.quantity)} · {p.entry_pct_estimated ? '按当前权益' : '开仓占比'} {fmtPct(p.entry_notional_pct, { decimals: 2 })}
+                      {fmtQty(p.quantity)} · 开仓占本金 {fmtPct(p.entry_notional_pct, { decimals: 2 })}
                     </div>
                   </div>
                 </div>
@@ -208,7 +231,7 @@ export function EventDetailPage() {
                     {fmtUsd(p.unrealized_pnl, { signed: true })}
                   </div>
                   <div className="num text-[10.5px] text-[#8E8B82]">
-                    占账户 {fmtPct(p.account_pnl_pct, { signed: true, decimals: 2 })}
+                    占本金 {fmtPct(p.account_pnl_pct, { signed: true, decimals: 2 })}
                   </div>
                 </div>
               </div>

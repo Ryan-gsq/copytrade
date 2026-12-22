@@ -1,12 +1,13 @@
-"""Frozen 21-table initial baseline (B21).
+"""Initial unified trade-ledger schema (27 tables).
 
 Revision ID: 0001_initial
 Revises:
-Create Date: 2026-12-18 00:00:00
+Create Date: 2026-12-22 00:00:00
 """
 from __future__ import annotations
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "0001_initial"
@@ -39,6 +40,12 @@ def upgrade() -> None:
     sa.Column('value_json', sa.Text(), nullable=False),
     sa.Column('updated_at_ms', sa.Integer(), nullable=False),
     sa.PrimaryKeyConstraint('key')
+    )
+    op.create_table('maintenance_schedules',
+    sa.Column('symbol', sa.String(length=64), nullable=False),
+    sa.Column('tiers_json', sa.Text(), nullable=False),
+    sa.Column('fetched_at_ms', sa.Integer(), nullable=False),
+    sa.PrimaryKeyConstraint('symbol')
     )
     op.create_table('notification_targets',
     sa.Column('id', sa.String(length=64), nullable=False),
@@ -141,62 +148,23 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('exchange', 'portfolio_id', name='uq_trader_exchange_portfolio')
     )
-    op.create_table('active_positions',
-    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+    op.create_table('account_snapshots',
+    sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('trader_id', sa.String(length=64), nullable=False),
-    sa.Column('symbol', sa.String(length=64), nullable=False),
-    sa.Column('position_side', sa.String(length=16), nullable=False),
-    sa.Column('lifecycle_id', sa.String(length=128), nullable=False),
-    sa.Column('quantity', sa.String(length=48), nullable=False),
-    sa.Column('entry_price', sa.String(length=48), nullable=False),
-    sa.Column('mark_price', sa.String(length=48), nullable=False),
-    sa.Column('leverage', sa.String(length=16), nullable=False),
-    sa.Column('isolated', sa.Boolean(), nullable=False),
-    sa.Column('unrealized_pnl', sa.String(length=48), nullable=False),
-    sa.Column('unrealized_pnl_pct', sa.String(length=48), nullable=False),
-    sa.Column('notional_value', sa.String(length=48), nullable=False),
-    sa.Column('is_estimated', sa.Boolean(), nullable=False),
-    sa.Column('behavior_tags_json', sa.Text(), nullable=False),
-    sa.Column('opened_at_ms', sa.Integer(), nullable=False),
-    sa.Column('updated_at_ms', sa.Integer(), nullable=False),
-    sa.Column('mfe_pct', sa.String(length=48), nullable=False),
-    sa.Column('mfe_pnl', sa.String(length=48), nullable=False),
-    sa.Column('mfe_at_ms', sa.Integer(), nullable=False),
-    sa.Column('mae_pct', sa.String(length=48), nullable=False),
-    sa.Column('mae_pnl', sa.String(length=48), nullable=False),
-    sa.Column('mae_at_ms', sa.Integer(), nullable=False),
+    sa.Column('round_start_ms', sa.Integer(), nullable=True),
+    sa.Column('as_of_ms', sa.Integer(), nullable=False),
+    sa.Column('collected_at_ms', sa.Integer(), nullable=False),
+    sa.Column('balance_at_ms', sa.Integer(), nullable=False),
+    sa.Column('reason', sa.String(length=32), nullable=False),
+    sa.Column('reference', sa.String(length=160), nullable=False),
+    sa.Column('estimated', sa.Boolean(), nullable=False),
+    sa.Column('data_json', sa.Text(), nullable=False),
     sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id'),
-    sa.UniqueConstraint('trader_id', 'symbol', 'position_side', name='uq_active_pos_key')
+    sa.UniqueConstraint('trader_id', 'reason', 'reference')
     )
-    op.create_table('closed_positions',
-    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
-    sa.Column('trader_id', sa.String(length=64), nullable=False),
-    sa.Column('lifecycle_id', sa.String(length=128), nullable=False),
-    sa.Column('symbol', sa.String(length=64), nullable=False),
-    sa.Column('position_side', sa.String(length=16), nullable=False),
-    sa.Column('leverage', sa.String(length=16), nullable=False),
-    sa.Column('isolated', sa.Boolean(), nullable=False),
-    sa.Column('avg_cost', sa.String(length=48), nullable=False),
-    sa.Column('avg_close_price', sa.String(length=48), nullable=False),
-    sa.Column('max_open_interest', sa.String(length=48), nullable=False),
-    sa.Column('closed_volume', sa.String(length=48), nullable=False),
-    sa.Column('realized_pnl', sa.String(length=48), nullable=False),
-    sa.Column('roi_pct', sa.String(length=48), nullable=False),
-    sa.Column('opened_at_ms', sa.Integer(), nullable=False),
-    sa.Column('closed_at_ms', sa.Integer(), nullable=False),
-    sa.Column('mfe_pct', sa.String(length=48), nullable=True),
-    sa.Column('mfe_pnl', sa.String(length=48), nullable=True),
-    sa.Column('mae_pct', sa.String(length=48), nullable=True),
-    sa.Column('mae_pnl', sa.String(length=48), nullable=True),
-    sa.Column('mfe_capture_ratio', sa.String(length=48), nullable=True),
-    sa.Column('source', sa.String(length=32), nullable=False),
-    sa.Column('behavior_tags_json', sa.Text(), nullable=False),
-    sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
-    sa.PrimaryKeyConstraint('id'),
-    sa.UniqueConstraint('trader_id', 'lifecycle_id', name='uq_closed_pos_lifecycle')
-    )
-    op.create_index('ix_closed_pos_trader_closed', 'closed_positions', ['trader_id', 'closed_at_ms'], unique=False)
+    op.create_index('ix_snapshot_round_time', 'account_snapshots', ['trader_id', 'round_start_ms', 'as_of_ms'], unique=False)
+    op.create_index('ix_snapshot_time', 'account_snapshots', ['trader_id', 'as_of_ms'], unique=False)
     op.create_table('copyist_lifecycle',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('trader_id', sa.String(length=64), nullable=False),
@@ -214,21 +182,6 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('trader_id', 'copy_portfolio_id', name='uq_copier_life')
     )
-    op.create_table('copyist_snapshots',
-    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
-    sa.Column('trader_id', sa.String(length=64), nullable=False),
-    sa.Column('captured_at_ms', sa.Integer(), nullable=False),
-    sa.Column('copy_portfolio_id', sa.String(length=64), nullable=False),
-    sa.Column('nickname', sa.String(length=255), nullable=False),
-    sa.Column('margin_balance', sa.String(length=48), nullable=False),
-    sa.Column('total_pnl', sa.String(length=48), nullable=False),
-    sa.Column('total_roi_pct', sa.String(length=48), nullable=False),
-    sa.Column('entry_time_ms', sa.Integer(), nullable=False),
-    sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
-    sa.PrimaryKeyConstraint('id'),
-    sa.UniqueConstraint('trader_id', 'captured_at_ms', 'copy_portfolio_id', name='uq_copier_snap')
-    )
-    op.create_index('ix_copier_snap_trader_time', 'copyist_snapshots', ['trader_id', 'captured_at_ms'], unique=False)
     op.create_table('daily_equity_cashflow',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('trader_id', sa.String(length=64), nullable=False),
@@ -271,40 +224,134 @@ def upgrade() -> None:
     op.create_index(op.f('ix_feed_events_id'), 'feed_events', ['id'], unique=True)
     op.create_index('ix_feed_time', 'feed_events', ['occurred_at_ms'], unique=False)
     op.create_index('ix_feed_trader_time', 'feed_events', ['trader_id', 'occurred_at_ms'], unique=False)
-    op.create_table('observations',
+    op.create_table('operations',
+    sa.Column('trader_id', sa.String(length=64), nullable=False),
+    sa.Column('id', sa.String(length=128), nullable=False),
+    sa.Column('lifecycle_id', sa.String(length=128), nullable=False),
+    sa.Column('round_start_ms', sa.Integer(), nullable=True),
+    sa.Column('symbol', sa.String(length=64), nullable=False),
+    sa.Column('position_side', sa.String(length=8), nullable=False),
+    sa.Column('side', sa.String(length=4), nullable=False),
+    sa.Column('action', sa.String(length=12), nullable=False),
+    sa.Column('started_at_ms', sa.Integer(), nullable=False),
+    sa.Column('ended_at_ms', sa.Integer(), nullable=False),
+    sa.Column('qty_before', sa.String(length=48), nullable=False),
+    sa.Column('qty_after', sa.String(length=48), nullable=False),
+    sa.Column('entry_before', sa.String(length=48), nullable=True),
+    sa.Column('entry_after', sa.String(length=48), nullable=True),
+    sa.Column('avg_price', sa.String(length=48), nullable=False),
+    sa.Column('quote_value', sa.String(length=48), nullable=False),
+    sa.Column('realized_pnl', sa.String(length=48), nullable=True),
+    sa.Column('parts_json', sa.Text(), nullable=False),
+    sa.Column('event_id', sa.String(length=128), nullable=True),
+    sa.CheckConstraint("action IN ('OPEN','ADD','REDUCE','CLOSE')"),
+    sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('trader_id', 'id')
+    )
+    op.create_index('ix_operation_position', 'operations', ['trader_id', 'lifecycle_id', 'started_at_ms'], unique=False)
+    op.create_index('ix_operation_time', 'operations', ['trader_id', 'ended_at_ms'], unique=False)
+    op.create_table('order_records',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('trader_id', sa.String(length=64), nullable=False),
-    sa.Column('stream', sa.String(length=32), nullable=False),
-    sa.Column('source_id', sa.String(length=255), nullable=False),
-    sa.Column('source_at_ms', sa.Integer(), nullable=False),
-    sa.Column('collected_at_ms', sa.Integer(), nullable=False),
-    sa.Column('historical', sa.Boolean(), nullable=False),
-    sa.Column('quality', sa.String(length=24), nullable=False),
-    sa.Column('payload_json', sa.Text(), nullable=False),
+    sa.Column('source_id', sa.String(length=64), nullable=False),
+    sa.Column('symbol', sa.String(length=64), nullable=False),
+    sa.Column('base_asset', sa.String(length=32), nullable=True),
+    sa.Column('quote_asset', sa.String(length=32), nullable=True),
+    sa.Column('side', sa.String(length=16), nullable=False),
+    sa.Column('position_side', sa.String(length=16), nullable=False),
+    sa.Column('order_type', sa.String(length=24), nullable=False),
+    sa.Column('executed_qty', sa.String(length=48), nullable=False),
+    sa.Column('avg_price', sa.String(length=48), nullable=False),
+    sa.Column('quote_value', sa.String(length=48), nullable=False),
+    sa.Column('realized_pnl', sa.String(length=48), nullable=False),
+    sa.Column('order_time_ms', sa.Integer(), nullable=False),
+    sa.Column('order_update_time_ms', sa.Integer(), nullable=False),
     sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id'),
-    sa.UniqueConstraint('trader_id', 'stream', 'source_id', name='uq_obs_dedup')
+    sa.UniqueConstraint('trader_id', 'source_id', name='uq_order_trader_source')
     )
-    op.create_index('ix_obs_trader_stream_time', 'observations', ['trader_id', 'stream', 'source_at_ms'], unique=False)
-    op.create_table('pending_merge_windows',
+    op.create_index('ix_order_trader_time', 'order_records', ['trader_id', 'order_update_time_ms'], unique=False)
+    op.create_table('position_reports',
+    sa.Column('trader_id', sa.String(length=64), nullable=False),
+    sa.Column('source_id', sa.String(length=128), nullable=False),
+    sa.Column('observed_at_ms', sa.Integer(), nullable=False),
+    sa.Column('payload_json', sa.Text(), nullable=False),
+    sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('trader_id', 'source_id')
+    )
+    op.create_table('positions',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('trader_id', sa.String(length=64), nullable=False),
     sa.Column('symbol', sa.String(length=64), nullable=False),
     sa.Column('position_side', sa.String(length=16), nullable=False),
-    sa.Column('action', sa.String(length=16), nullable=False),
-    sa.Column('started_at_ms', sa.Integer(), nullable=False),
-    sa.Column('flush_at_ms', sa.Integer(), nullable=False),
-    sa.Column('last_event_at_ms', sa.Integer(), nullable=False),
-    sa.Column('merge_count', sa.Integer(), nullable=False),
-    sa.Column('qty_before', sa.String(length=48), nullable=False),
-    sa.Column('qty_after', sa.String(length=48), nullable=False),
-    sa.Column('avg_price', sa.String(length=48), nullable=False),
+    sa.Column('lifecycle_id', sa.String(length=128), nullable=False),
+    sa.Column('quantity', sa.String(length=48), nullable=False),
+    sa.Column('entry_price', sa.String(length=48), nullable=False),
+    sa.Column('mark_price', sa.String(length=48), nullable=False),
+    sa.Column('leverage', sa.String(length=16), nullable=False),
+    sa.Column('isolated', sa.Boolean(), nullable=False),
+    sa.Column('unrealized_pnl', sa.String(length=48), nullable=False),
+    sa.Column('unrealized_pnl_pct', sa.String(length=48), nullable=False),
+    sa.Column('notional_value', sa.String(length=48), nullable=False),
+    sa.Column('is_estimated', sa.Boolean(), nullable=False),
+    sa.Column('behavior_tags_json', sa.Text(), nullable=False),
+    sa.Column('opened_at_ms', sa.Integer(), nullable=False),
+    sa.Column('updated_at_ms', sa.Integer(), nullable=False),
+    sa.Column('closed_at_ms', sa.Integer(), nullable=False),
+    sa.Column('round_start_ms', sa.Integer(), nullable=True),
+    sa.Column('source', sa.String(length=32), nullable=False),
+    sa.Column('report_id', sa.String(length=128), nullable=True),
+    sa.Column('mfe_pct', sa.String(length=48), nullable=False),
+    sa.Column('mfe_pnl', sa.String(length=48), nullable=False),
+    sa.Column('mfe_at_ms', sa.Integer(), nullable=False),
+    sa.Column('mae_pct', sa.String(length=48), nullable=False),
+    sa.Column('mae_pnl', sa.String(length=48), nullable=False),
+    sa.Column('mae_at_ms', sa.Integer(), nullable=False),
+    sa.Column('avg_close_price', sa.String(length=48), nullable=False),
+    sa.Column('max_open_interest', sa.String(length=48), nullable=False),
+    sa.Column('closed_volume', sa.String(length=48), nullable=False),
     sa.Column('realized_pnl', sa.String(length=48), nullable=False),
-    sa.Column('payload_json', sa.Text(), nullable=False),
+    sa.Column('roi_pct', sa.String(length=48), nullable=False),
+    sa.Column('mfe_capture_ratio', sa.String(length=48), nullable=True),
+    sa.Column('fill_pnl', sa.String(length=48), nullable=True),
+    sa.Column('first_qty', sa.String(length=48), nullable=True),
+    sa.Column('first_price', sa.String(length=48), nullable=True),
+    sa.Column('peak_notional', sa.String(length=48), nullable=False),
+    sa.Column('add_count', sa.Integer(), nullable=False),
+    sa.Column('reduce_count', sa.Integer(), nullable=False),
+    sa.Column('adverse_count', sa.Integer(), nullable=False),
+    sa.Column('last_trade_ms', sa.Integer(), nullable=True),
+    sa.Column('underwater_since_ms', sa.Integer(), nullable=True),
+    sa.Column('max_underwater_ms', sa.Integer(), nullable=False),
+    sa.Column('max_leverage', sa.String(length=48), nullable=True),
+    sa.Column('closest_pct', sa.String(length=48), nullable=True),
+    sa.Column('closest_at_ms', sa.Integer(), nullable=True),
     sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id'),
-    sa.UniqueConstraint('trader_id', 'symbol', 'position_side', name='uq_merge_window_key')
+    sa.UniqueConstraint('trader_id', 'lifecycle_id'),
+    sa.UniqueConstraint('trader_id', 'report_id')
     )
+    op.create_index('ix_positions_closed', 'positions', ['trader_id', 'closed_at_ms'], unique=False)
+    op.create_index('uq_open_position', 'positions', ['trader_id', 'symbol', 'position_side'], unique=True, sqlite_where=sa.text('closed_at_ms = 0'))
+    op.create_table('projection_runs',
+    sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+    sa.Column('trader_id', sa.String(length=64), nullable=False),
+    sa.Column('name', sa.String(length=48), nullable=False),
+    sa.Column('algorithm_version', sa.Integer(), nullable=False),
+    sa.Column('input_revision', sa.Integer(), nullable=False),
+    sa.Column('parameters_hash', sa.String(length=64), nullable=False),
+    sa.Column('status', sa.String(length=24), nullable=False),
+    sa.Column('covered_from_ms', sa.Integer(), nullable=True),
+    sa.Column('covered_to_ms', sa.Integer(), nullable=True),
+    sa.Column('started_at_ms', sa.Integer(), nullable=False),
+    sa.Column('finished_at_ms', sa.Integer(), nullable=True),
+    sa.Column('result_count', sa.Integer(), nullable=False),
+    sa.Column('quality_json', sa.Text(), nullable=False),
+    sa.Column('error_code', sa.String(length=64), nullable=True),
+    sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index('ix_proj_runs_trader_name', 'projection_runs', ['trader_id', 'name', 'id'], unique=False)
     op.create_table('risk_history',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('trader_id', sa.String(length=64), nullable=False),
@@ -353,6 +400,17 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('trader_id', 'rule_id', 'scope_key', name='uq_risk_state_key')
     )
+    op.create_table('rounds',
+    sa.Column('trader_id', sa.String(length=64), nullable=False),
+    sa.Column('started_at_ms', sa.Integer(), nullable=False),
+    sa.Column('closed_at_ms', sa.Integer(), nullable=False),
+    sa.Column('opening_balance', sa.String(length=48), nullable=True),
+    sa.Column('estimated_at_ms', sa.Integer(), nullable=True),
+    sa.Column('closing_equity', sa.String(length=48), nullable=True),
+    sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('trader_id', 'started_at_ms')
+    )
+    op.create_index('uq_round_open', 'rounds', ['trader_id'], unique=True, sqlite_where=sa.text('closed_at_ms = 0'))
     op.create_table('subscription_overrides',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('trader_id', sa.String(length=64), nullable=False),
@@ -365,6 +423,25 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('trader_id', 'target_id', 'topic', name='uq_sub_override')
     )
+    op.create_table('sync_state',
+    sa.Column('trader_id', sa.String(length=64), nullable=False),
+    sa.Column('stream', sa.String(length=48), nullable=False),
+    sa.Column('lane', sa.String(length=24), nullable=False),
+    sa.Column('cursor_json', sa.Text(), nullable=True),
+    sa.Column('covered_from_ms', sa.Integer(), nullable=True),
+    sa.Column('covered_to_ms', sa.Integer(), nullable=True),
+    sa.Column('coverage', sa.String(length=24), nullable=False),
+    sa.Column('last_attempt_ms', sa.Integer(), nullable=True),
+    sa.Column('last_success_ms', sa.Integer(), nullable=True),
+    sa.Column('next_due_ms', sa.Integer(), nullable=True),
+    sa.Column('failure_count', sa.Integer(), nullable=False),
+    sa.Column('empty_streak', sa.Integer(), nullable=False),
+    sa.Column('last_error_code', sa.String(length=64), nullable=True),
+    sa.Column('revision', sa.Integer(), nullable=False),
+    sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('trader_id', 'stream', 'lane')
+    )
+    op.create_index('ix_sync_state_due', 'sync_state', ['lane', 'next_due_ms'], unique=False)
     op.create_table('transfer_records',
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('trader_id', sa.String(length=64), nullable=False),
@@ -376,8 +453,7 @@ def upgrade() -> None:
     sa.Column('amount', sa.String(length=48), nullable=False),
     sa.Column('from_account', sa.String(length=128), nullable=True),
     sa.Column('to_account', sa.String(length=128), nullable=True),
-    sa.Column('equity_before', sa.String(length=48), nullable=True),
-    sa.Column('equity_ratio_pct', sa.String(length=48), nullable=True),
+    sa.Column('principal_before', sa.String(length=48), nullable=True),
     sa.Column('floating_pnl_at_time', sa.String(length=48), nullable=True),
     sa.Column('in_position_flag', sa.Boolean(), nullable=False),
     sa.Column('context_tags_json', sa.Text(), nullable=False),
@@ -400,6 +476,7 @@ def upgrade() -> None:
     sa.Column('max_attempts', sa.Integer(), nullable=False),
     sa.Column('next_attempt_at_ms', sa.Integer(), nullable=False),
     sa.Column('lease_expires_at_ms', sa.Integer(), nullable=True),
+    sa.Column('claimed_seq', sa.Integer(), server_default='0', nullable=False),
     sa.Column('receipt', sa.String(length=512), nullable=True),
     sa.Column('last_error', sa.String(length=512), nullable=True),
     sa.Column('created_at_ms', sa.Integer(), nullable=False),
@@ -410,6 +487,28 @@ def upgrade() -> None:
     sa.UniqueConstraint('event_id', 'target_id', name='uq_outbox_event_target')
     )
     op.create_index('ix_outbox_status_next', 'outbox_tasks', ['status', 'next_attempt_at_ms'], unique=False)
+    op.create_table('projection_heads',
+    sa.Column('trader_id', sa.String(length=64), nullable=False),
+    sa.Column('name', sa.String(length=48), nullable=False),
+    sa.Column('input_revision', sa.Integer(), nullable=False),
+    sa.Column('dirty_from_ms', sa.Integer(), nullable=True),
+    sa.Column('active_run_id', sa.Integer(), nullable=True),
+    sa.ForeignKeyConstraint(['active_run_id'], ['projection_runs.id'], ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['trader_id'], ['traders.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('trader_id', 'name')
+    )
+    op.create_table('transfer_context',
+    sa.Column('run_id', sa.Integer(), nullable=False),
+    sa.Column('transfer_id', sa.Integer(), nullable=False),
+    sa.Column('floating_pnl_at_time', sa.String(length=48), nullable=True),
+    sa.Column('in_position_flag', sa.Boolean(), nullable=False),
+    sa.Column('context_tags_json', sa.Text(), nullable=False),
+    sa.Column('quality', sa.String(length=24), nullable=False),
+    sa.Column('evidence_json', sa.Text(), nullable=False),
+    sa.ForeignKeyConstraint(['run_id'], ['projection_runs.id'], ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['transfer_id'], ['transfer_records.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('run_id', 'transfer_id')
+    )
 
 
 def downgrade() -> None:

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from bisect import bisect_right
 from collections import defaultdict
 from decimal import Decimal
 from typing import Any
@@ -16,26 +17,23 @@ from ..db import immediate_transaction, now_ms
 from ..domain.analytics import TransferSummaryRow, build_daily_equity_series
 from ..domain.engine import compute_mfe_capture_ratio, evaluate_transfer_context, update_mfe_mae
 from ..domain.identity import is_demo_trader_id
-from ..domain.replay import replay_position_at_time
 from ..domain.types import ZERO, d_str, ms_to_utc_date, to_decimal
 from ..domain.valuation import (
     choose_kline_interval,
     compute_excursion_from_klines,
     kline_interval_ms,
-    position_roe_pct,
 )
 from ..models import (
-    ActivePosition,
-    ClosedPosition,
     DailyEquityCashflow,
-    OrderRecord,
+    Operation,
+    Position,
     ProjectionRun,
     Trader,
     TransferContextProjection,
     TransferRecord,
 )
 from ..ports.exchange import ExchangeAdapter
-from ..storage.progress import advance_sync_state, get_backfill_cursor, is_stream_complete
+from ..storage.progress import advance_sync_state, get_backfill_cursor
 from ..storage.projections import (
     active_transfer_contexts,
     get_projection_head,
@@ -44,15 +42,33 @@ from ..storage.projections import (
     publish_projection_run,
     start_projection_run,
 )
+from .ingest import evaluate_risk_metrics, record_valuation
 from .policies import get_effective_risk_rules
+from .position_risk import MAX_EQUITY_AGE_MS, value_portfolio
 from .proxy import candidate_proxies_for_trader
 
 logger = logging.getLogger(__name__)
 
 DAILY_EQUITY_ALGO_VERSION = 1
-TRANSFER_CONTEXT_ALGO_VERSION = 2
-EXCURSIONS_ALGO_VERSION = 1
+TRANSFER_CONTEXT_ALGO_VERSION = 4
+EXCURSIONS_ALGO_VERSION = 2
 KLINE_TRANSIENT_COOLDOWN_MS = 60_000
+
+
+def _inventory(
+    session: Session, trader_id: str, positions: list[Position],
+) -> dict[str, list[tuple[int, Decimal, Decimal]]]:
+    """Use the same allocated fills for historical exposure at transfers and candle extremes."""
+    result: dict[str, list[tuple[int, Decimal, Decimal]]] = defaultdict(list)
+    covered = [p.lifecycle_id for p in positions if p.fill_pnl is not None]
+    if not covered:
+        return result
+    for lifecycle, raw in session.execute(select(Operation.lifecycle_id, Operation.parts_json).where(
+        Operation.trader_id == trader_id, Operation.lifecycle_id.in_(covered),
+    ).order_by(Operation.started_at_ms, Operation.ended_at_ms)):
+        for part in json.loads(raw):
+            result[lifecycle].append((part["time"], to_decimal(part["qty_after"]), to_decimal(part["entry_after"])))
+    return result
 
 
 class BackfillService:
@@ -176,17 +192,17 @@ class BackfillService:
         updated = 0
         with self._sf() as session:
             active_rows = list(
-                session.scalars(select(ActivePosition).where(ActivePosition.trader_id == trader_id)).all()
+                session.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == trader_id)).all()
             )
             closed_rows = list(
                 session.scalars(
-                    select(ClosedPosition)
+                    select(Position)
                     .where(
-                        ClosedPosition.trader_id == trader_id,
-                        ClosedPosition.mfe_pct.is_(None),
-                        ClosedPosition.source == "binance",
+                        Position.trader_id == trader_id,
+                        Position.mfe_at_ms == 0,
+                        Position.source == "binance",
                     )
-                    .order_by(ClosedPosition.closed_at_ms.desc())
+                    .order_by(Position.closed_at_ms.desc())
                     .limit(closed_limit)
                 ).all()
             )
@@ -210,6 +226,7 @@ class BackfillService:
                 if trader is not None
                 else [None]
             )
+            inventory = _inventory(session, trader_id, pending_active + closed_rows)
             exc_head = get_projection_head(session, trader_id, "excursions")
             exc_rev = exc_head.input_revision if exc_head is not None else 0
 
@@ -235,6 +252,7 @@ class BackfillService:
             exc = compute_excursion_from_klines(
                 klines=klines,
                 side=ap.position_side,
+                inventory=inventory.get(ap.lifecycle_id),
                 avg_cost=to_decimal(ap.entry_price),
                 quantity=to_decimal(ap.quantity),
                 leverage=to_decimal(ap.leverage, Decimal("1")),
@@ -248,8 +266,8 @@ class BackfillService:
                 continue
             k_mfe_p, k_mfe_v, k_mfe_t, k_mae_p, k_mae_v, k_mae_t = exc
             with self._sf() as session, immediate_transaction(session):
-                row = session.get(ActivePosition, ap.id)
-                if row is not None and row.lifecycle_id == ap.lifecycle_id and row.entry_price == ap.entry_price:
+                row = session.get(Position, ap.id)
+                if row is not None and row.closed_at_ms == 0 and row.lifecycle_id == ap.lifecycle_id and row.entry_price == ap.entry_price:
                     mfe_p, mfe_v, mfe_t, mae_p, mae_v, mae_t = update_mfe_mae(
                         prev_mfe_pct=to_decimal(row.mfe_pct),
                         prev_mfe_pnl=to_decimal(row.mfe_pnl),
@@ -287,13 +305,13 @@ class BackfillService:
         for cp in closed_rows:
             if cp.closed_at_ms <= cp.opened_at_ms:
                 with self._sf() as session, immediate_transaction(session):
-                    row_c = session.get(ClosedPosition, cp.id)
+                    row_c = session.get(Position, cp.id)
                     if row_c is not None:
                         row_c.source = "binance_no_kline"
                 continue
             if cp.closed_at_ms - cp.opened_at_ms < 60_000:
                 with self._sf() as session, immediate_transaction(session):
-                    row_c = session.get(ClosedPosition, cp.id)
+                    row_c = session.get(Position, cp.id)
                     if row_c is not None:
                         realized = to_decimal(row_c.realized_pnl)
                         roi_val = to_decimal(row_c.roi_pct)
@@ -303,6 +321,7 @@ class BackfillService:
                         row_c.mae_pct = d_str(min(ZERO, roi_val), 2) or "0"
                         row_c.mae_pnl = d_str(min(ZERO, realized), 4) or "0"
                         row_c.mfe_capture_ratio = d_str(compute_mfe_capture_ratio(realized, mfe_v), 4)
+                        row_c.mfe_at_ms = row_c.mae_at_ms = cp.closed_at_ms
                         row_c.source = "binance_short"
                         updated += 1
                 continue
@@ -323,7 +342,8 @@ class BackfillService:
             exc = compute_excursion_from_klines(
                 klines=klines,
                 side=cp.position_side,
-                avg_cost=to_decimal(cp.avg_cost),
+                inventory=inventory.get(cp.lifecycle_id),
+                avg_cost=to_decimal(cp.entry_price),
                 quantity=to_decimal(cp.max_open_interest),
                 leverage=to_decimal(cp.leverage, Decimal("1")),
                 start_ms=cp.opened_at_ms,
@@ -331,7 +351,7 @@ class BackfillService:
                 interval_ms=step,
             )
             with self._sf() as session, immediate_transaction(session):
-                row_c = session.get(ClosedPosition, cp.id)
+                row_c = session.get(Position, cp.id)
                 if row_c is None:
                     continue
                 if exc is None:
@@ -345,7 +365,8 @@ class BackfillService:
                     row_c.mae_pct = d_str(mae_p, 2) or "0"
                     row_c.mae_pnl = d_str(mae_v, 4) or "0"
                     row_c.mfe_capture_ratio = d_str(cap, 4)
-                    row_c.source = "binance_kline"
+                    row_c.mfe_at_ms, row_c.mae_at_ms = _mt, _at
+                    row_c.source = "binance_kline" if cp.lifecycle_id in inventory else "binance_kline_approx"
                     updated += 1
             await asyncio.sleep(0.08)
 
@@ -358,10 +379,10 @@ class BackfillService:
             with self._sf() as session, immediate_transaction(session):
                 rem_closed = (
                     session.scalar(
-                        select(func.count(ClosedPosition.id)).where(
-                            ClosedPosition.trader_id == trader_id,
-                            ClosedPosition.mfe_pct.is_(None),
-                            ClosedPosition.source == "binance",
+                        select(func.count(Position.id)).where(
+                            Position.trader_id == trader_id,
+                            Position.mfe_at_ms == 0,
+                            Position.source == "binance",
                         )
                     )
                     or 0
@@ -396,58 +417,35 @@ class BackfillService:
         return updated
 
     def sync_live_peaks(self) -> int:
-        """Update ActivePosition MFE/MAE peaks in DB when a fresh markPrice sets a new extreme (active traders only)."""
-        prices = self._market.snapshot()
-        if not prices:
-            return 0
+        """Use the same fresh marks for the dashboard, high-water marks and alert transitions."""
         ts = now_ms()
         changed = 0
         with self._sf() as session:
-            active_trader_ids = set(session.scalars(select(Trader.id).where(Trader.paused.is_(False))).all())
-            rows = list(session.scalars(select(ActivePosition)).all())
-            to_update: list[tuple[int, str, str, int, str, str, int]] = []
-            for r in rows:
-                if is_demo_trader_id(r.trader_id) or r.trader_id not in active_trader_ids:
+            ids = session.scalars(select(Trader.id).where(
+                Trader.paused.is_(False), Trader.initial_sync_done.is_(True), Trader.sync_status == "healthy",
+                Trader.last_position_poll_ms >= ts - MAX_EQUITY_AGE_MS,
+                Trader.last_detail_poll_ms >= ts - MAX_EQUITY_AGE_MS,
+                Trader.id.in_(select(Position.trader_id).where(Position.closed_at_ms == 0)),
+            )).all()
+        for tid in ids:
+            if is_demo_trader_id(tid):
+                continue
+            with self._sf() as session, immediate_transaction(session):
+                trader = session.get(Trader, tid)
+                if not trader or trader.paused or trader.sync_status != "healthy":
                     continue
-                mp = self._market.get_fresh(r.symbol.upper(), max_age_ms=10_000)
-                if mp is None or mp <= ZERO:
+                cursor = get_backfill_cursor(session, tid, "positions", "live") or {}
+                if not cursor.get("priced"):
                     continue
-                entry = to_decimal(r.entry_price)
-                qty = to_decimal(r.quantity)
-                lev = to_decimal(r.leverage, Decimal("1"))
-                if entry <= ZERO or qty <= ZERO:
+                symbols = set(session.scalars(select(Position.symbol).where(
+                    Position.trader_id == tid, Position.closed_at_ms == 0,
+                )))
+                marks = {sym: str(price) for sym in symbols if (price := self._market.get_fresh(sym)) and price > ZERO}
+                if not marks or len(marks) != len(symbols):
                     continue
-                upnl = (mp - entry) * qty if r.position_side == "LONG" else (entry - mp) * qty
-                upnl_pct = position_roe_pct(upnl, qty, mp, lev)
-                mfe_p, mfe_v, mfe_t, mae_p, mae_v, mae_t = update_mfe_mae(
-                    prev_mfe_pct=to_decimal(r.mfe_pct),
-                    prev_mfe_pnl=to_decimal(r.mfe_pnl),
-                    prev_mfe_at_ms=r.mfe_at_ms,
-                    prev_mae_pct=to_decimal(r.mae_pct),
-                    prev_mae_pnl=to_decimal(r.mae_pnl),
-                    prev_mae_at_ms=r.mae_at_ms,
-                    cur_pnl=upnl,
-                    cur_pnl_pct=upnl_pct,
-                    at_ms=ts,
-                )
-                ns_mfe_p = d_str(mfe_p, 6) or "0"
-                ns_mae_p = d_str(mae_p, 6) or "0"
-                ns_mfe_v = d_str(mfe_v, 4) or "0"
-                ns_mae_v = d_str(mae_v, 4) or "0"
-                if ns_mfe_p != r.mfe_pct or ns_mae_p != r.mae_pct or ns_mfe_v != r.mfe_pnl or ns_mae_v != r.mae_pnl:
-                    to_update.append((r.id, ns_mfe_p, ns_mfe_v, mfe_t, ns_mae_p, ns_mae_v, mae_t))
-            if to_update:
-                with immediate_transaction(session):
-                    for rid, mp_, mv_, mt_, ap_, av_, at_ in to_update:
-                        row = session.get(ActivePosition, rid)
-                        if row is not None:
-                            row.mfe_pct = mp_
-                            row.mfe_pnl = mv_
-                            row.mfe_at_ms = mt_
-                            row.mae_pct = ap_
-                            row.mae_pnl = av_
-                            row.mae_at_ms = at_
-                            changed += 1
+                portfolio, risk, valued = value_portfolio(session, trader, marks)
+                changed += record_valuation(session, trader, ts, portfolio, risk, valued, live=True)
+                evaluate_risk_metrics(session, trader, ts, portfolio, risk, valued)
         return changed
 
     async def backfill_transfer_context(self, trader_id: str, *, limit: int = 25, force: bool = False) -> int:
@@ -541,52 +539,10 @@ class BackfillService:
             if not pending and not dirty:
                 return 0
 
-            start_day = ms_to_utc_date(trader.start_time_ms) if trader.start_time_ms else None
             proxy_urls = [c.url for c in candidate_proxies_for_trader(session, trader, self._secret_key)]
-            closed_all = list(
-                session.scalars(
-                    select(ClosedPosition).where(
-                        ClosedPosition.trader_id == trader_id,
-                        ClosedPosition.source != "snapshot_lifecycle",
-                    )
-                ).all()
-            )
-            active_all = list(session.scalars(select(ActivePosition).where(ActivePosition.trader_id == trader_id)).all())
-            ord_rows = list(
-                session.scalars(
-                    select(OrderRecord)
-                    .where(OrderRecord.trader_id == trader_id)
-                    .order_by(OrderRecord.order_update_time_ms.asc(), OrderRecord.id.asc())
-                ).all()
-            )
-            orders_complete = is_stream_complete(session, trader_id, "orders", "backfill")
-            oldest_ord = (
-                ord_rows[0].order_update_time_ms
-                if (ord_rows and (len(ord_rows) >= 200 or not orders_complete))
-                else None
-            )
-            orders_by_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for o in ord_rows:
-                orders_by_sym[o.symbol.upper()].append(
-                    {
-                        "id": o.id,
-                        "symbol": o.symbol,
-                        "side": o.side,
-                        "position_side": o.position_side,
-                        "executed_qty": o.executed_qty,
-                        "avg_price": o.avg_price,
-                        "realized_pnl": o.realized_pnl,
-                        "order_time_ms": o.order_time_ms,
-                        "order_update_time_ms": o.order_update_time_ms,
-                    }
-                )
-            daily_rows = list(
-                session.scalars(
-                    select(DailyEquityCashflow)
-                    .where(DailyEquityCashflow.trader_id == trader_id)
-                    .order_by(DailyEquityCashflow.date_utc.asc())
-                ).all()
-            )
+            positions = list(session.scalars(select(Position).where(Position.trader_id == trader_id)))
+            closed_all = [p for p in positions if p.closed_at_ms]
+            inventory = _inventory(session, trader_id, positions)
 
         price_cache: dict[tuple[str, int], Decimal | str] = {}
 
@@ -620,8 +576,6 @@ class BackfillService:
             t_ms = tr.occurred_at_ms
             if tr.trans_type == "LEAD_INVEST":
                 computed[tr.id] = {
-                    "equity_before": None,
-                    "equity_ratio_pct": None,
                     "floating_pnl_at_time": "0",
                     "in_position_flag": False,
                     "context_tags": ["初始建仓资金"],
@@ -631,14 +585,7 @@ class BackfillService:
                 }
                 continue
 
-            overlapping: list[tuple[str, str, int, Decimal, Decimal]] = []
-            for c in closed_all:
-                if c.opened_at_ms <= t_ms < c.closed_at_ms:
-                    overlapping.append((c.symbol.upper(), c.position_side, c.opened_at_ms, to_decimal(c.avg_cost), to_decimal(c.max_open_interest)))
-            for a in active_all:
-                if a.opened_at_ms <= t_ms:
-                    overlapping.append((a.symbol.upper(), a.position_side, a.opened_at_ms, to_decimal(a.entry_price), to_decimal(a.quantity)))
-
+            overlapping = [p for p in positions if p.opened_at_ms <= t_ms and (not p.closed_at_ms or t_ms < p.closed_at_ms)]
             in_pos = len(overlapping) > 0
             est_fpnl: Decimal | None = ZERO
             had_transient = False
@@ -647,24 +594,18 @@ class BackfillService:
             if in_pos:
                 total_fpnl = ZERO
                 all_priced = True
-                for sym, side, opened_ms, fallback_entry, fallback_qty in overlapping:
-                    qty = fallback_qty
-                    entry = fallback_entry
-                    sym_ords = orders_by_sym.get(sym, [])
-                    if sym_ords and (oldest_ord is None or oldest_ord <= opened_ms):
-                        is_hedge_pos = any(
-                            str(o.get("position_side") or "BOTH").upper() in ("LONG", "SHORT")
-                            for o in sym_ords
-                            if int(o.get("order_update_time_ms") or 0) >= opened_ms
-                        )
-                        rep = replay_position_at_time(
-                            sym_ords, start_ms=opened_ms, target_ms=t_ms, side=side, is_hedge=is_hedge_pos
-                        )
-                        if rep is not None and rep[0] > ZERO and rep[1] > ZERO:
-                            qty, entry = rep
-                            used_replay_syms.append(sym)
-                    if entry <= ZERO or qty <= ZERO:
+                for position in overlapping:
+                    sym, side = position.symbol, position.position_side
+                    points = inventory.get(position.lifecycle_id, [])
+                    idx = bisect_right(points, t_ms, key=lambda point: point[0]) - 1
+                    if idx < 0:
+                        all_priced = False
                         continue
+                    _, qty, entry = points[idx]
+                    if entry <= ZERO or qty <= ZERO:
+                        all_priced = False
+                        continue
+                    used_replay_syms.append(sym)
                     px_res = await _price_at(sym, t_ms)
                     if isinstance(px_res, str):
                         all_priced = False
@@ -676,34 +617,13 @@ class BackfillService:
                     diff = (px_res - entry) if side == "LONG" else (entry - px_res)
                     total_fpnl += diff * qty
                 est_fpnl = total_fpnl if all_priced else None
+                if tr.feed_event_id and tr.floating_pnl_at_time is not None and tr.in_position_flag:
+                    est_fpnl = to_decimal(tr.floating_pnl_at_time)
+                    had_transient = False
 
             if had_transient and not had_empty:
                 transient_skipped += 1
                 continue
-
-            day_str = ms_to_utc_date(t_ms)
-            day_start_ms = (t_ms // 86_400_000) * 86_400_000
-            prev_eod = ZERO
-            for dr in reversed(daily_rows):
-                if dr.date_utc < day_str:
-                    if start_day is not None and dr.date_utc < start_day:
-                        break
-                    prev_eod = max(ZERO, to_decimal(dr.eod_real_balance))
-                    break
-            same_day_flow = ZERO
-            for other in all_transfers:
-                if other.occurred_at_ms < day_start_ms:
-                    continue
-                if other.occurred_at_ms > t_ms or (other.occurred_at_ms == t_ms and other.id >= tr.id):
-                    break
-                amt = abs(to_decimal(other.amount))
-                same_day_flow += amt if other.direction == "DEPOSIT" else -amt
-            same_day_rpnl = sum(
-                (to_decimal(c.realized_pnl) for c in closed_all if day_start_ms <= c.closed_at_ms < t_ms),
-                ZERO,
-            )
-            running_eq = prev_eod + same_day_flow + same_day_rpnl
-            eq_before: Decimal | None = running_eq if running_eq > ZERO else None
 
             prev_closes = [c.closed_at_ms for c in closed_all if c.closed_at_ms <= t_ms]
             mins_since_close = (t_ms - max(prev_closes)) // 60_000 if prev_closes else None
@@ -712,7 +632,7 @@ class BackfillService:
                 direction=tr.direction,
                 trans_type=tr.trans_type,
                 amount=to_decimal(tr.amount),
-                equity_before=eq_before,
+                principal_before=to_decimal(tr.principal_before),
                 floating_pnl=est_fpnl,
                 in_position=in_pos,
                 minutes_since_last_close=mins_since_close,
@@ -721,10 +641,10 @@ class BackfillService:
             tags = list(ev_eval.context_tags)
             if ev_eval.rule_version is not None:
                 tags.append(f"规则 v{ev_eval.rule_version}")
-            quality = "no_kline" if (in_pos and had_empty) else "complete"
+            quality = "complete"
+            if est_fpnl is None:
+                quality = "no_kline" if had_empty else "incomplete_fills"
             computed[tr.id] = {
-                "equity_before": d_str(eq_before, 2) if eq_before is not None else None,
-                "equity_ratio_pct": d_str(ev_eval.equity_ratio_pct, 2) if eq_before is not None else None,
                 "floating_pnl_at_time": (d_str(est_fpnl, 2) or "0") if est_fpnl is not None else None,
                 "in_position_flag": in_pos,
                 "context_tags": tags,
@@ -750,8 +670,6 @@ class BackfillService:
         for tid, prev_row in base_map.items():
             if tid in valid_ids and tid not in computed:
                 merged_rows[tid] = {
-                    "equity_before": prev_row.equity_before,
-                    "equity_ratio_pct": prev_row.equity_ratio_pct,
                     "floating_pnl_at_time": prev_row.floating_pnl_at_time,
                     "in_position_flag": prev_row.in_position_flag,
                     "context_tags_json": prev_row.context_tags_json,
@@ -760,8 +678,6 @@ class BackfillService:
                 }
         for tid, item in computed.items():
             merged_rows[tid] = {
-                "equity_before": item["equity_before"],
-                "equity_ratio_pct": item["equity_ratio_pct"],
                 "floating_pnl_at_time": item["floating_pnl_at_time"],
                 "in_position_flag": item["in_position_flag"],
                 "context_tags_json": json.dumps(item["context_tags"], ensure_ascii=False),
@@ -793,8 +709,6 @@ class BackfillService:
                     TransferContextProjection(
                         run_id=run.id,
                         transfer_id=tid,
-                        equity_before=vals["equity_before"],
-                        equity_ratio_pct=vals["equity_ratio_pct"],
                         floating_pnl_at_time=vals["floating_pnl_at_time"],
                         in_position_flag=vals["in_position_flag"],
                         context_tags_json=vals["context_tags_json"],
@@ -825,8 +739,6 @@ class BackfillService:
                         continue
                     row.in_position_flag = item["in_position_flag"]
                     row.floating_pnl_at_time = item["floating_pnl_at_time"]
-                    row.equity_before = item["equity_before"]
-                    row.equity_ratio_pct = item["equity_ratio_pct"]
                     row.context_tags_json = json.dumps(item["context_tags"], ensure_ascii=False)
                     row.rule_version = item["rule_version"]
             prune_old_runs(session, trader_id, "transfer_context", keep=2)

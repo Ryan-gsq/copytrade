@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from .types import (
-    HUNDRED,
     ZERO,
     EventAction,
     HysteresisRule,
@@ -20,7 +19,7 @@ from .types import (
     d_str,
     ms_to_utc8,
 )
-from .valuation import position_roe_pct
+from .valuation import percentage, position_roe_pct
 
 
 def normalize_positions(items: list[PositionSnapshotItem]) -> dict[tuple[str, str], NormalizedPosition]:
@@ -112,6 +111,8 @@ class PositionDelta:
     unrealized_pnl: Decimal
     is_estimated: bool
     previous_state: ExistingPositionState | NormalizedPosition | None = None
+    order_id: int | None = None
+    fill_pnl: Decimal | None = None
 
 
 def diff_positions(
@@ -327,7 +328,7 @@ def evaluate_hysteresis(rule: HysteresisRule, currently_triggered: bool, value: 
 @dataclass(frozen=True)
 class TransferEvaluation:
     direction: str
-    equity_ratio_pct: Decimal | None
+    principal_ratio_pct: Decimal | None
     context_tags: list[str]
     matched_topics: list[str]
     risk_reason: str | None
@@ -339,7 +340,7 @@ def evaluate_transfer_context(
     direction: str,
     trans_type: str,
     amount: Decimal,
-    equity_before: Decimal | None,
+    principal_before: Decimal | None,
     floating_pnl: Decimal | None,
     in_position: bool,
     minutes_since_last_close: int | None,
@@ -350,9 +351,7 @@ def evaluate_transfer_context(
     risk_reason: str | None = None
     rule_version: int | None = None
 
-    ratio: Decimal | None = None
-    if equity_before is not None and equity_before > ZERO:
-        ratio = (abs(amount) / equity_before) * HUNDRED
+    ratio = percentage(abs(amount), principal_before)
 
     if trans_type == "LEAD_INVEST":
         tags.append("初始建仓资金")
@@ -369,7 +368,7 @@ def evaluate_transfer_context(
                     matched.append(Topic.RISK.value)
                     rule_version = underwater_deposit_rule.version
                     risk_reason = (
-                        f"浮亏时转入比例 {d_str(ratio, 1)}% ≥ {d_str(underwater_deposit_rule.trigger_value, 1)}%"
+                        f"浮亏时转入占划转前本金 {d_str(ratio, 2)}% ≥ {d_str(underwater_deposit_rule.trigger_value, 2)}%"
                         f" · 规则 v{underwater_deposit_rule.version}"
                     )
             elif floating_pnl is None:
@@ -393,7 +392,7 @@ def evaluate_transfer_context(
 
     return TransferEvaluation(
         direction=direction,
-        equity_ratio_pct=ratio,
+        principal_ratio_pct=ratio,
         context_tags=tags,
         matched_topics=matched,
         risk_reason=risk_reason,

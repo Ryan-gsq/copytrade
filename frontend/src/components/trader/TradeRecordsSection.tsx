@@ -1,480 +1,424 @@
-import { useMemo } from 'react';
-import type { ClosedPosition, OrdersPage, TransfersPage } from '../../api/types';
-import {
-  fmtDecimal,
-  fmtPct,
-  fmtPrice,
-  fmtQty,
-  fmtUsd,
-  fmtUtc8,
-  pnlColor,
-  toNum,
-} from '../../lib/format';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { api } from '../../api/client';
+import type { ActivePosition, ClosedPosition, LedgerEntry, OrderRecord, Round, TransferRecord } from '../../api/types';
+import { fmtLeverage, fmtPct, fmtPrice, fmtQty, fmtUsd, fmtUtc8, pnlColor, toNum } from '../../lib/format';
 import { ContextTag, DirectionBadge } from '../Badges';
+import { EChartBox } from '../charts/EChartBox';
 
-interface DisplayOrderRow {
-  key: string;
-  time: string;
-  symbol: string;
-  side: string;
-  position_side: string;
-  order_type: string;
-  avg_price: number;
-  qty: number;
-  quote_value: number;
-  realized_pnl: number;
-  count: number;
+const sections = {
+  timeline: '操作与资金',
+  trades: '买入 / 卖出成交',
+  closed: '历史仓位',
+  transfers: '转入 / 转出',
+  snapshots: '权益快照',
+};
+type Section = keyof typeof sections;
+const size = 30;
+const refresh = 30_000;
+const small = 'text-[11.5px] text-[#6C6A64]';
+const empty = 'py-7 text-center text-[13px] text-[#6C6A64]';
+const control = 'input-warm h-8 text-[12px]';
+const details = 'px-4 py-3 text-[12px] bg-[#FAF9F5] border-b border-[#E6DFD8]';
+const row = 'flex flex-wrap items-center gap-x-5 gap-y-1 px-4 py-3 border-b border-[#EBE6DF] text-[12.5px] num';
+
+function money(value: string | null | undefined) {
+  return <span className={pnlColor(value)}>{fmtUsd(value, { signed: true, decimals: 2 })}</span>;
 }
 
-function fmtHoldDuration(openedIso: string, closedIso: string): string {
-  const diffMin = Math.max(0, Math.floor((new Date(closedIso).getTime() - new Date(openedIso).getTime()) / 60_000));
-  if (diffMin < 60) return `${diffMin}m`;
-  const h = Math.floor(diffMin / 60);
-  const m = diffMin % 60;
-  if (h >= 48) return `${Math.floor(h / 24)}d ${h % 24}h`;
-  return `${h}h ${m}m`;
+function duration(ms: number) {
+  if (ms < 60_000) return Math.floor(ms / 1000) + ' 秒';
+  return Math.floor(ms / 3_600_000) + 'h ' + Math.floor(ms / 60_000) % 60 + 'm';
 }
 
-export function TradeRecordsSection({
-  subTab,
-  onSubTabChange,
-  orders,
-  closedPositions,
-  transfers,
-  symbol,
-  onSymbolChange,
-  side,
-  onSideChange,
-  fold,
-  onFoldChange,
-  page,
-  onPageChange,
-  trDir,
-  onTrDirChange,
-  trPage,
-  onTrPageChange,
-  tzLabel,
-}: {
-  subTab: 'orders' | 'closed' | 'transfers';
-  onSubTabChange: (t: 'orders' | 'closed' | 'transfers') => void;
-  orders?: OrdersPage;
-  closedPositions: ClosedPosition[];
-  transfers?: TransfersPage;
-  symbol: string;
-  onSymbolChange: (s: string) => void;
-  side: string;
-  onSideChange: (s: string) => void;
-  fold: boolean;
-  onFoldChange: (v: boolean) => void;
-  page: number;
-  onPageChange: (p: number) => void;
-  trDir: string;
-  onTrDirChange: (d: string) => void;
-  trPage: number;
-  onTrPageChange: (p: number) => void;
-  tzLabel: string;
-}) {
-  const displayOrders = useMemo<DisplayOrderRow[]>(() => {
-    const raw = orders?.items ?? [];
-    if (!fold) {
-      return raw.map((o) => ({
-        key: o.id,
-        time: o.order_update_time,
-        symbol: o.symbol,
-        side: o.side,
-        position_side: o.position_side,
-        order_type: o.order_type,
-        avg_price: toNum(o.avg_price),
-        qty: toNum(o.executed_qty),
-        quote_value: toNum(o.quote_value),
-        realized_pnl: toNum(o.realized_pnl),
-        count: 1,
-      }));
-    }
-    const grouped: DisplayOrderRow[] = [];
-    for (const o of raw) {
-      const prev = grouped[grouped.length - 1];
-      const oMs = new Date(o.order_update_time).getTime();
-      const prevMs = prev ? new Date(prev.time).getTime() : 0;
-      const qty = toNum(o.executed_qty);
-      const price = toNum(o.avg_price);
-      const exactNotional = price * qty;
-      const val = exactNotional > 0 ? exactNotional : toNum(o.quote_value);
-      const pnl = toNum(o.realized_pnl);
-      if (
-        prev &&
-        prev.symbol === o.symbol &&
-        prev.side === o.side &&
-        prev.position_side === o.position_side &&
-        prev.order_type === o.order_type &&
-        Math.abs(prevMs - oMs) <= 15_000
-      ) {
-        const nextQty = prev.qty + qty;
-        const nextVal = prev.avg_price * prev.qty + val;
-        prev.qty = nextQty;
-        prev.quote_value = nextVal;
-        prev.avg_price = nextQty > 0 ? nextVal / nextQty : prev.avg_price;
-        prev.realized_pnl += pnl;
-        prev.count += 1;
-      } else {
-        grouped.push({
-          key: o.id,
-          time: o.order_update_time,
-          symbol: o.symbol,
-          side: o.side,
-          position_side: o.position_side,
-          order_type: o.order_type,
-          avg_price: toNum(o.avg_price),
-          qty,
-          quote_value: val,
-          realized_pnl: pnl,
-          count: 1,
-        });
-      }
-    }
-    return grouped;
-  }, [orders?.items, fold]);
-
+function Pages({ page, total, change }: { page: number; total: number; change: (p: number) => void }) {
+  if (total <= size && page === 1) return null;
   return (
-    <section className="surface-card overflow-hidden">
-      <div className="px-4 py-3 bg-[#F5F0E8] border-b border-[#E6DFD8] flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onSubTabChange('orders')}
-            className={`h-[30px] px-3 rounded-[7px] text-[13px] font-medium border cursor-pointer ${
-              subTab === 'orders'
-                ? 'bg-[#181715] text-[#FAF9F5] border-[#181715]'
-                : 'bg-white text-[#3D3D3A] border-[#E6DFD8]'
-            }`}
-          >
-            买入 / 卖出成交 <span className="num opacity-80 ml-1">{orders?.total ?? 0}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onSubTabChange('closed')}
-            className={`h-[30px] px-3 rounded-[7px] text-[13px] font-medium border cursor-pointer ${
-              subTab === 'closed'
-                ? 'bg-[#181715] text-[#FAF9F5] border-[#181715]'
-                : 'bg-white text-[#3D3D3A] border-[#E6DFD8]'
-            }`}
-          >
-            历史已平仓位 <span className="num opacity-80 ml-1">{closedPositions.length || ''}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onSubTabChange('transfers')}
-            className={`h-[30px] px-3 rounded-[7px] text-[13px] font-medium border cursor-pointer ${
-              subTab === 'transfers'
-                ? 'bg-[#181715] text-[#FAF9F5] border-[#181715]'
-                : 'bg-white text-[#3D3D3A] border-[#E6DFD8]'
-            }`}
-          >
-            转入 / 转出明细 <span className="num opacity-80 ml-1">{transfers?.total ?? 0}</span>
-          </button>
-        </div>
-
-        {subTab === 'orders' ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(orders?.symbols?.length ?? 0) > 0 ? (
-              <select
-                value={symbol}
-                onChange={(e) => onSymbolChange(e.target.value)}
-                className="input-warm h-[28px] text-[12px]"
-              >
-                <option value="">全部合约</option>
-                {(orders?.symbols ?? []).map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            ) : null}
-            {[
-              { k: '', label: '全部' },
-              { k: 'BUY', label: '买入' },
-              { k: 'SELL', label: '卖出' },
-            ].map((opt) => (
-              <button
-                key={opt.k}
-                type="button"
-                onClick={() => onSideChange(opt.k)}
-                className={`h-[28px] px-2.5 rounded-[6px] text-[12px] border cursor-pointer ${
-                  side === opt.k
-                    ? 'bg-[#181715] text-[#FAF9F5] border-[#181715]'
-                    : 'bg-white text-[#3D3D3A] border-[#E6DFD8]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-            <label className="inline-flex items-center gap-1 text-[11.5px] text-[#3D3D3A] ml-1 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={fold}
-                onChange={(e) => onFoldChange(e.target.checked)}
-                className="accent-[#CC785C]"
-              />
-              合并 15s 碎单
-            </label>
-          </div>
-        ) : subTab === 'transfers' ? (
-          <div className="flex items-center gap-1.5">
-            {[
-              { k: '', label: '全部' },
-              { k: 'DEPOSIT', label: '仅转入' },
-              { k: 'WITHDRAW', label: '仅转出' },
-            ].map((opt) => (
-              <button
-                key={opt.k}
-                type="button"
-                onClick={() => onTrDirChange(opt.k)}
-                className={`h-[28px] px-2.5 rounded-[6px] text-[12px] border cursor-pointer ${
-                  trDir === opt.k
-                    ? 'bg-[#181715] text-[#FAF9F5] border-[#181715]'
-                    : 'bg-white text-[#3D3D3A] border-[#E6DFD8]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        ) : null}
+    <div className="flex items-center justify-between gap-2 bg-[#FAF9F5] px-4 py-2.5 text-[12px]">
+      <span className="num">{page} / {Math.max(1, Math.ceil(total / size))} 页 · 共 {total} 条</span>
+      <div className="flex gap-2">
+        <button className="btn-secondary" disabled={page <= 1} onClick={() => change(page - 1)}>上一页</button>
+        <button className="btn-secondary" disabled={page * size >= total} onClick={() => change(page + 1)}>下一页</button>
       </div>
+    </div>
+  );
+}
 
-      {subTab === 'orders' ? (
-        displayOrders.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#8E8B82]">
-            暂无买卖成交记录，后台同步后会自动更新。
+function EventLink({ id }: { id?: string | null }) {
+  return id ? <Link className="text-[#97533E] hover:underline" to={`/events/${encodeURIComponent(id)}`}>查看动态 ↗</Link> : null;
+}
+
+function CapitalChange({ metrics }: { metrics?: LedgerEntry['metrics'] }) {
+  if (!metrics) return null;
+  const m = metrics;
+  return (
+    <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-[#6C6A64]">
+      {m.round_principal && <span>{m.principal_estimated ? '估算本金' : '本金'} {fmtUsd(m.round_principal)}</span>}
+      {m.estimated_balance && <span>权益 {fmtUsd(m.estimated_balance)}</span>}
+      {m.floating_pnl_pct && <span>浮盈亏占本金 {fmtPct(m.floating_pnl_pct, { signed: true, decimals: 2 })}</span>}
+      {m.nominal_leverage && <span>杠杆 {m.before_leverage && fmtLeverage(m.before_leverage) + ' → '}{fmtLeverage(m.nominal_leverage)}</span>}
+      {m.liquidation_down_pct && <span>组合强平 ↓ {m.before_down_pct && fmtPct(m.before_down_pct, { decimals: 2 }) + ' → '}{fmtPct(m.liquidation_down_pct, { decimals: 2 })}</span>}
+      {m.liquidation_up_pct && <span>组合强平 ↑ {m.before_up_pct && fmtPct(m.before_up_pct, { decimals: 2 }) + ' → '}{fmtPct(m.liquidation_up_pct, { decimals: 2 })}</span>}
+    </div>
+  );
+}
+
+function CashRow({ cash, metrics }: { cash: TransferRecord; metrics?: LedgerEntry['metrics'] }) {
+  const deposit = cash.direction === 'DEPOSIT';
+  return (
+    <div className={`${row} bg-[#F9F5ED]`}>
+      <span className={small}>{fmtUtc8(cash.occurred_at)}</span>
+      <strong className={deposit ? 'text-[#1D7455]' : 'text-[#97533E]'}>{deposit ? '转入 +' : '转出 −'}{fmtQty(cash.amount)} {cash.coin}</strong>
+      {cash.principal_before && <span>划转前本金 {fmtUsd(cash.principal_before)} · 占 {fmtPct(cash.principal_ratio_pct, { decimals: 2 })}</span>}
+      {cash.in_position_flag && <span>当时浮盈亏 {money(cash.floating_pnl_at_time)}</span>}
+      {cash.context_tags.map(tag => <ContextTag key={tag} label={tag} />)}
+      <EventLink id={cash.feed_event_id} />
+      <CapitalChange metrics={metrics} />
+    </div>
+  );
+}
+
+function RawOrders({ orders }: { orders: (OrderRecord & { allocated_qty?: string; allocated_pnl?: string | null })[] }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="num w-full min-w-[695px] border-collapse text-right text-[12px] [&_td]:px-3 [&_td]:py-2.5 [&_th]:p-3 [&_th]:font-normal">
+        <thead className="bg-[#FAF9F5] text-[#6C6A64]">
+          <tr><th className="text-left">成交时间</th><th>合约</th><th>方向 / 类型</th><th>成交均价</th><th>数量</th><th>成交额</th><th>成交盈亏</th></tr>
+        </thead>
+        <tbody>
+          {orders.map(o => (
+            <tr key={o.id} className="border-t border-[#EBE6DF]">
+              <td className="text-left" title={`下单于 ${fmtUtc8(o.order_time)} · ${o.source_id}`}>{fmtUtc8(o.order_update_time)}</td>
+              <td>{o.symbol}{!o.matched && <div className="text-[11px] text-[#995F12]">待匹配仓位</div>}</td>
+              <td><span className={o.side === 'BUY' ? 'text-[#228B67]' : 'text-[#C64545]'}>{o.side === 'BUY' ? '买入' : '卖出'}</span> / {o.order_type}</td>
+              <td>{fmtPrice(o.avg_price)}</td>
+              <td>{fmtQty(o.executed_qty)}
+                {o.allocated_qty && toNum(o.allocated_qty) !== toNum(o.executed_qty) && (
+                  <div className={small}>反手分配 {fmtQty(o.allocated_qty)} · {money(o.allocated_pnl)}</div>
+                )}
+              </td>
+              <td>{fmtUsd(o.quote_value, { decimals: 2 })}</td>
+              <td>{money(o.realized_pnl)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function LedgerRows({ items, expanded = false }: { items: LedgerEntry[]; expanded?: boolean }) {
+  return items.map(item => {
+    if (item.kind === 'cash') return <CashRow key={item.cash.source_id} cash={item.cash} metrics={item.metrics} />;
+    const op = item.trade;
+    const estimated = op.source === 'snapshot';
+    return (
+      <details key={op.operation_id} open={expanded} className="group bg-white">
+        <summary className={`${row} cursor-pointer list-none hover:bg-[#FCFAF7]`}>
+          <div className="flex items-center gap-2 min-w-[138px]">
+            <ChevronRight size={14} className="group-open:rotate-90" />
+            <div className={small}>{fmtUtc8(op.started_at)}
+              {op.merge_count > 1 && <div>至 {fmtUtc8(op.ended_at, false)} · {op.merge_count} 笔</div>}
+            </div>
           </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[780px]">
-              <thead>
-                <tr className="border-b border-[#E6DFD8] bg-[#FAF9F5] text-[11.5px] font-medium text-[#6C6A64]">
-                  <th className="py-2.5 px-4">时间 ({tzLabel})</th>
-                  <th className="py-2.5 px-3">合约</th>
-                  <th className="py-2.5 px-3">方向</th>
-                  <th className="py-2.5 px-3">类型</th>
-                  <th className="py-2.5 px-3 text-right">成交均价</th>
-                  <th className="py-2.5 px-3 text-right">数量 / 成交额</th>
-                  <th className="py-2.5 px-4 text-right">已实现盈亏</th>
-                </tr>
-              </thead>
-              <tbody>
-                {displayOrders.map((o) => {
-                  const isBuy = o.side === 'BUY';
-                  const hasPnl = Math.abs(o.realized_pnl) > 0.0001;
-                  return (
-                    <tr key={o.key} className="border-b border-[#EBE6DF] last:border-b-0">
-                      <td className="py-2.5 px-4 num text-[12px] text-[#3D3D3A]">{fmtUtc8(o.time)}</td>
-                      <td className="py-2.5 px-3 num text-[12.5px] font-medium text-[#141413]">
-                        {o.symbol}
-                        {o.count > 1 ? (
-                          <span className="ml-1.5 rounded-[5px] bg-[#EFE9DE] border border-[#DDD6CC] px-1.5 py-0.5 text-[10.5px] font-normal text-[#6C6A64]">
-                            {o.count} 笔
-                          </span>
-                        ) : null}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`inline-flex rounded-[6px] px-2 py-0.5 text-[11px] font-medium border ${
-                            isBuy
-                              ? 'bg-[#E4F5EE] border-[#B8E3D3] text-[#1D7455]'
-                              : 'bg-[#FAEAEA] border-[#EFC6C6] text-[#C64545]'
-                          }`}
-                        >
-                          {isBuy ? '买入' : '卖出'}
-                          {o.position_side === 'LONG' ? ' · 多' : o.position_side === 'SHORT' ? ' · 空' : ''}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 num text-[11.5px] text-[#6C6A64]">{o.order_type}</td>
-                      <td className="py-2.5 px-3 text-right num text-[12.5px] text-[#141413]">{fmtPrice(o.avg_price)}</td>
-                      <td className="py-2.5 px-3 text-right">
-                        <div className="num text-[12.5px] text-[#141413]">{fmtQty(o.qty)}</div>
-                        <div className="num text-[11px] text-[#8E8B82]">{fmtUsd(o.quote_value, { compact: true })}</div>
-                      </td>
-                      <td className={`py-2.5 px-4 text-right num text-[12.5px] ${hasPnl ? pnlColor(o.realized_pnl) : 'text-[#8E8B82]'}`}>
-                        {hasPnl ? fmtUsd(o.realized_pnl, { signed: true }) : '—'}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="min-w-[112px]">
+            <strong className="font-medium">{op.symbol}</strong>
+            <div className={op.side === 'BUY' ? 'text-[#1D7455]' : 'text-[#C64545]'}>{op.label} {op.behavior_tag && '· ' + op.behavior_tag}</div>
           </div>
-        )
-      ) : subTab === 'closed' ? (
-        closedPositions.length === 0 ? (
-          <div className="p-8 text-center text-[13px] text-[#8E8B82]">暂无历史已平仓位</div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[820px]">
-              <thead>
-                <tr className="border-b border-[#E6DFD8] bg-[#FAF9F5] text-[11.5px] font-medium text-[#6C6A64]">
-                  <th className="py-2.5 px-4">平仓时间 ({tzLabel})</th>
-                  <th className="py-2.5 px-3">合约 / 方向</th>
-                  <th className="py-2.5 px-3 text-right">开仓 → 平仓价</th>
-                  <th className="py-2.5 px-3 text-right">最大持仓 / 成交量</th>
-                  <th className="py-2.5 px-3 text-right">已实现盈亏</th>
-                  <th className="py-2.5 px-3 text-right">最大浮盈 / 浮亏</th>
-                  <th className="py-2.5 px-4 text-right">持仓时长</th>
-                </tr>
-              </thead>
-              <tbody>
-                {closedPositions.map((c) => {
-                  const maxOi = toNum(c.max_open_interest);
-                  const closedVol = toNum(c.closed_volume);
-                  const churn = maxOi > 0 ? closedVol / maxOi : 0;
-                  return (
-                    <tr key={c.lifecycle_id} className="border-b border-[#EBE6DF] last:border-b-0">
-                      <td className="py-2.5 px-4 num text-[12px] text-[#3D3D3A]">{fmtUtc8(c.closed_at)}</td>
-                      <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-1.5">
-                          <DirectionBadge side={c.position_side} />
-                          <span className="num text-[12.5px] font-medium text-[#141413]">{c.symbol}</span>
-                          <span className="num text-[11px] text-[#6C6A64]">{fmtDecimal(c.leverage)}x</span>
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 text-right num text-[12px] text-[#3D3D3A]">
-                        {fmtPrice(c.avg_cost)} → {fmtPrice(c.avg_close_price)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right num text-[12px] text-[#3D3D3A]">
-                        <div>
-                          {fmtQty(maxOi)}
-                          {churn > 1.25 ? (
-                            <span className="text-[10.5px] text-[#8E8B82] ml-1" title="累计成交量 / 最大持仓">
-                              ({churn.toFixed(1)}×)
-                            </span>
-                          ) : null}
-                        </div>
-                        {churn > 1.01 ? <div className="text-[10.5px] text-[#8E8B82]">成交 {fmtQty(closedVol)}</div> : null}
-                      </td>
-                      <td className="py-2.5 px-3 text-right">
-                        <div className={`num text-[12.5px] font-medium ${pnlColor(c.realized_pnl)}`}>
-                          {fmtUsd(c.realized_pnl, { signed: true })}
-                        </div>
-                        <div className={`num text-[11px] ${pnlColor(c.roi_pct)}`}>{fmtPct(c.roi_pct, { signed: true })}</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-right num text-[11.5px]">
-                        {c.mfe_pct !== null && c.mae_pct !== null ? (
-                          <div>
-                            <span className="text-[#228B67]">+{Math.abs(toNum(c.mfe_pct)).toFixed(1)}%</span>
-                            <span className="text-[#8E8B82] mx-1">/</span>
-                            <span className="text-[#C64545]">-{Math.abs(toNum(c.mae_pct)).toFixed(1)}%</span>
-                          </div>
-                        ) : c.source === 'binance_no_kline' || c.source === 'binance_short' ? (
-                          <span className="text-[#8E8B82]">—</span>
-                        ) : (
-                          <span className="text-[#8E8B82]">回补中</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-4 text-right num text-[12px] text-[#6C6A64]">
-                        {fmtHoldDuration(c.opened_at, c.closed_at)}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="min-w-[120px]">
+            {fmtQty(op.qty_before)} → {fmtQty(op.qty_after)}
+            <div className={small}>{op.side === 'BUY' ? '买' : '卖'} {fmtQty(op.executed_qty)} {op.quantity_pct && '· ' + fmtPct(op.quantity_pct, { decimals: 2 })}</div>
           </div>
-        )
-      ) : (transfers?.items ?? []).length === 0 ? (
-        <div className="p-8 text-center text-[13px] text-[#8E8B82]">暂无出入金台账记录</div>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[780px]">
-            <thead>
-              <tr className="border-b border-[#E6DFD8] bg-[#FAF9F5] text-[11.5px] font-medium text-[#6C6A64]">
-                <th className="py-2.5 px-4">时间 ({tzLabel})</th>
-                <th className="py-2.5 px-3">方向</th>
-                <th className="py-2.5 px-3 text-right">金额</th>
-                <th className="py-2.5 px-3 text-right">划转前权益 / 占比</th>
-                <th className="py-2.5 px-3 text-right">当时持仓浮盈亏</th>
-                <th className="py-2.5 px-4">上下文标记</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(transfers?.items ?? []).map((tr) => (
-                <tr key={tr.id} className="border-b border-[#EBE6DF] last:border-b-0">
-                  <td className="py-2.5 px-4 num text-[12px] text-[#3D3D3A]">{fmtUtc8(tr.occurred_at)}</td>
-                  <td className="py-2.5 px-3">
-                    <span
-                      className={`inline-flex rounded-[6px] px-2 py-0.5 text-[11px] font-medium border ${
-                        tr.direction === 'DEPOSIT'
-                          ? 'bg-[#E4F5EE] border-[#B8E3D3] text-[#1D7455]'
-                          : 'bg-[#FAEAEA] border-[#EFC6C6] text-[#C64545]'
-                      }`}
-                    >
-                      {tr.direction === 'DEPOSIT' ? '转入' : '转出'}
-                    </span>
-                  </td>
-                  <td className={`py-2.5 px-3 text-right num text-[13px] font-medium ${tr.direction === 'DEPOSIT' ? 'text-[#228B67]' : 'text-[#C64545]'}`}>
-                    {tr.direction === 'DEPOSIT' ? '+' : '-'}
-                    {toNum(tr.amount).toLocaleString('en-US', { maximumFractionDigits: 2 })} {tr.coin}
-                  </td>
-                  <td className="py-2.5 px-3 text-right num text-[12px] text-[#3D3D3A]">
-                    {tr.equity_before ? fmtUsd(tr.equity_before) : '—'}
-                    {tr.equity_ratio_pct ? <span className="text-[#8E8B82] ml-1">({fmtPct(tr.equity_ratio_pct)})</span> : null}
-                  </td>
-                  <td className={`py-2.5 px-3 text-right num text-[12px] ${pnlColor(tr.in_position_flag ? tr.floating_pnl_at_time : null)}`}>
-                    {tr.in_position_flag && tr.floating_pnl_at_time !== null ? fmtUsd(tr.floating_pnl_at_time, { signed: true }) : '—'}
-                  </td>
-                  <td className="py-2.5 px-4">
-                    <div className="flex flex-wrap gap-1">
-                      {tr.context_tags.map((tag) => (
-                        <ContextTag key={tag} label={tag} />
-                      ))}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="min-w-[110px]">{estimated ? '参考' : '均价'} {fmtPrice(op.avg_price)}
+            <div className={small}>{fmtUsd(op.quote_value, { decimals: 2 })}</div>
+          </div>
+          <div className="sm:ml-auto sm:text-right">{money(op.realized_pnl)}
+            <div className={small}>{estimated ? '快照估算' : '成交盈亏'}</div>
+          </div>
+        </summary>
+        <div className={details}>
+          <div className="mb-2 flex flex-wrap justify-between gap-2">
+            <span>持仓均价 {fmtPrice(op.entry_before)} → {fmtPrice(op.entry_after)}</span>
+            {op.entry_notional_pct != null && (
+              <span>开仓名义占本金 {fmtPct(op.before_entry_notional_pct, { decimals: 2 })} → {fmtPct(op.entry_notional_pct, { decimals: 2 })}</span>
+            )}
+            {op.change_notional_pct != null && <span>本次成交占本金 {fmtPct(op.change_notional_pct, { decimals: 2 })}</span>}
+            {!expanded && <EventLink id={op.event_id} />}
+          </div>
+          <CapitalChange metrics={item.metrics} />
+          {item.fills.length > 0 ? <RawOrders orders={item.fills} /> : <div className={small}>等待原始成交核对</div>}
+        </div>
+      </details>
+    );
+  });
+}
+
+export function LifecycleHistory({ traderId, position }: { traderId: string; position: ActivePosition | ClosedPosition }) {
+  const [page, setPage] = useState(1);
+  const p = position;
+  const { data, isLoading, isError } = useQuery({
+    queryKey: ['ledger', traderId, 'position', p.lifecycle_id, page],
+    queryFn: () => api.getLedger(traderId, { lifecycle: p.lifecycle_id, page: String(page) }),
+    refetchInterval: refresh,
+  });
+  return (
+    <div className={details}>
+      <div className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3 xl:grid-cols-5">
+        <span>首仓 {fmtQty(p.first_qty)} @ {fmtPrice(p.first_price)}</span>
+        <span>首仓名义 {fmtUsd(p.first_notional)}</span>
+        <span>峰值名义 {toNum(p.peak_notional) ? fmtUsd(p.peak_notional) : '—'}</span>
+        <span>加仓 {p.add_count} 次 · 其中逆势 {p.adverse_count} 次</span>
+        <span>累计成交盈亏 {money(p.fill_pnl)}</span>
+        <span>整仓盈亏 {money(p.lifetime_pnl)}</span>
+        <span>最大浮盈 {money(p.mfe_pnl)}</span>
+        <span>最大浮亏 {money(p.mae_pnl)}</span>
+        <span>账户最高杠杆 {fmtLeverage(p.max_leverage)}</span>
+        <span>最长浮亏 {p.max_underwater_ms ? duration(p.max_underwater_ms) : '—'}</span>
+        <span>最近操作 {fmtUtc8(p.last_trade)}</span>
+        <span>最小强平距离 {fmtPct(p.closest_pct, { decimals: 2 })} {p.closest_at && fmtUtc8(p.closest_at)}</span>
+        {p.status !== 'OPEN' && <>
+          <span>交易所平仓 {money(p.report_pnl)}</span>
+          <span>待解释差额 {money(p.difference)}</span>
+          <span>峰值回吐 {fmtUsd(p.giveback)}</span>
+          <span>谷底回升 {fmtUsd(p.rebound)}</span>
+        </>}
+      </div>
+      {p.extreme_source && <p className={small}>最大浮盈与最大浮亏{p.extreme_source}</p>}
+      {p.fill_pnl == null && <p className="mt-2 text-[#995F12]">原始成交覆盖不完整，累计成交盈亏待核对。</p>}
+      {p.status === 'DISCREPANCY' && (
+        <p className="mt-2 text-[#995F12]">整仓盈亏采用交易所平仓值。差额为交易所平仓盈亏减去累计成交盈亏，具体构成待核对。</p>
+      )}
+      {p.fill_pnl != null && data && data.quantities.length > 2 && (
+        <div className="mt-3">
+          <p className={small}>每次操作后的持仓数量</p>
+          <EChartBox height={130} option={{
+            animation: false,
+            grid: { left: 6, right: 20, top: 12, bottom: 6, containLabel: true },
+            tooltip: { trigger: 'axis', confine: true },
+            xAxis: { type: 'time', axisLabel: { fontSize: 10, hideOverlap: true } },
+            yAxis: { type: 'value', min: 0, splitNumber: 3, axisLabel: { fontSize: 10 } },
+            series: [{
+              name: '持仓数量', type: 'line', step: 'end', symbolSize: 5,
+              data: data.quantities.map(([at, qty]) => [at, toNum(qty)]),
+              color: '#97533E', areaStyle: { opacity: 0.08 },
+            }],
+          }} />
         </div>
       )}
+      <div className="mt-3 mb-2 flex flex-wrap justify-between gap-2 text-[#6C6A64]">
+        <span>持仓期间操作与账户划转 · {data?.total ?? '—'} 条</span>
+        <span>按时间倒序 · 资金划转归属整个账户</span>
+      </div>
+      {isLoading ? '正在读取…' : isError ? '读取失败' : data?.items.length ? <LedgerRows items={data.items} /> : '暂无可核对的操作记录'}
+      <Pages page={page} total={data?.total ?? 0} change={setPage} />
+    </div>
+  );
+}
 
-      {subTab === 'orders' && orders && orders.total > orders.page_size ? (
-        <div className="px-4 py-2.5 bg-[#FAF9F5] border-t border-[#EBE6DF] flex items-center justify-between text-[12px]">
-          <span className="num text-[#6C6A64]">
-            第 {page} 页 / 共 {Math.ceil(orders.total / orders.page_size)} 页（共 {orders.total} 笔）
+function ClosedRows({ traderId, rows }: { traderId: string; rows: ClosedPosition[] }) {
+  const [opened, setOpened] = useState('');
+  return rows.map(p => {
+    const expanded = opened === p.lifecycle_id;
+    const state = { CLOSED: '待核对', CONFIRMED: '已确认', DISCREPANCY: '盈亏有差额', OPEN: '持仓中' }[p.status];
+    return (
+      <div key={p.lifecycle_id}>
+        <button className={`${row} w-full text-left cursor-pointer hover:bg-[#FCFAF7]`} aria-expanded={expanded}
+          onClick={() => setOpened(expanded ? '' : p.lifecycle_id)}>
+          <span className="flex min-w-[148px] items-center gap-2">
+            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            <DirectionBadge side={p.position_side} /><strong>{p.symbol}</strong>
           </span>
-          <div className="flex gap-2">
-            <button type="button" disabled={page <= 1} onClick={() => onPageChange(page - 1)} className="btn-secondary h-[28px] text-[12px]">
-              上一页
-            </button>
-            <button
-              type="button"
-              disabled={page * orders.page_size >= orders.total}
-              onClick={() => onPageChange(page + 1)}
-              className="btn-secondary h-[28px] text-[12px]"
-            >
-              下一页
-            </button>
-          </div>
-        </div>
-      ) : null}
+          <span>{fmtUtc8(p.opened_at)} → {fmtUtc8(p.closed_at)}
+            <span className={`block ${small}`}>持仓 {duration(Date.parse(p.closed_at) - Date.parse(p.opened_at))} · 加 {p.add_count} 次 / 减 {p.reduce_count} 次</span>
+          </span>
+          <span>{fmtPrice(p.avg_cost)} → {fmtPrice(p.avg_close_price)}
+            <span className={`block ${small}`}>最大 {fmtQty(p.max_open_interest)} · 平仓 {fmtQty(p.closed_volume)}</span>
+          </span>
+          <span className="sm:ml-auto sm:text-right">{money(p.lifetime_pnl)}
+            <span className={`block text-[11px] ${p.status === 'CONFIRMED' ? 'text-[#1D7455]' : 'text-[#995F12]'}`}>
+              {state} {p.status === 'DISCREPANCY' && fmtUsd(p.difference, { signed: true, decimals: 2 })}
+            </span>
+          </span>
+        </button>
+        {expanded && <LifecycleHistory traderId={traderId} position={p} />}
+      </div>
+    );
+  });
+}
 
-      {subTab === 'transfers' && transfers && transfers.total > transfers.page_size ? (
-        <div className="px-4 py-2.5 bg-[#FAF9F5] border-t border-[#EBE6DF] flex items-center justify-between text-[12px]">
-          <span className="num text-[#6C6A64]">
-            第 {trPage} 页 / 共 {Math.ceil(transfers.total / transfers.page_size)} 页（共 {transfers.total} 笔）
-          </span>
-          <div className="flex gap-2">
-            <button type="button" disabled={trPage <= 1} onClick={() => onTrPageChange(trPage - 1)} className="btn-secondary h-[28px] text-[12px]">
-              上一页
-            </button>
-            <button
-              type="button"
-              disabled={trPage * transfers.page_size >= transfers.total}
-              onClick={() => onTrPageChange(trPage + 1)}
-              className="btn-secondary h-[28px] text-[12px]"
-            >
-              下一页
-            </button>
+const reasons: Record<string, string> = {
+  balance: '交易所权益', poll: '定时估值', extreme: '风险极值', OPEN: '开仓', ADD: '加仓',
+  REDUCE: '减仓', CLOSE: '平仓', DEPOSIT: '转入', WITHDRAW: '转出', TRIGGERED: '风险触发', RECOVERED: '风险恢复',
+};
+
+function SnapshotRows({ traderId, cycle }: { traderId: string; cycle: number }) {
+  const [page, setPage] = useState(1);
+  const { data, isError } = useQuery({
+    queryKey: ['ledger', traderId, 'snapshots', cycle, page],
+    queryFn: () => api.getSnapshots(traderId, cycle, page), refetchInterval: refresh,
+  });
+  if (!data) return <p className={empty}>{isError ? '快照读取失败' : '读取中…'}</p>;
+  if (!data.total) return <p className={empty}>这一轮没有保存权益快照</p>;
+  const impact = data.impact;
+  return (
+    <>
+      {impact && (
+        <div className={details}>
+          <div className="mb-1 text-[13px] font-medium">采样期杠杆变化　{fmtLeverage(impact.first)} → {fmtLeverage(impact.latest)}</div>
+          <div className="num flex flex-wrap gap-x-5 gap-y-1">
+            {([['开仓与加仓', impact.increase], ['减仓与平仓', impact.decrease], ['资金划转', impact.cash], ['行情及其他', impact.market_and_other]]).map(([label, value]) => (
+              <span key={label}>{label} {toNum(value) > 0 ? '+' : ''}{fmtLeverage(value ?? '0')}</span>
+            ))}
           </div>
+          <p className={`mt-1 ${small}`}>按首末两次可用估值计算，行情及其他包含费用和权益校准差异。</p>
         </div>
-      ) : null}
+      )}
+      {data.items.map((s, i) => (
+        <details key={s.time + s.reason + i}>
+          <summary className={`${row} cursor-pointer`}>
+            <span>{fmtUtc8(s.time)}</span><span>{s.data.symbol && s.data.label ? `${s.data.symbol} ${s.data.label}` : reasons[s.reason] ?? s.reason} {s.estimated && '· 估算'}</span>
+            <span>权益 {fmtUsd(s.data.estimated_balance ?? s.data.account_equity, { decimals: 2 })}</span>
+            <span>浮盈亏 {money(s.data.floating_pnl)}</span>
+            <span>杠杆 {fmtLeverage(s.data.nominal_leverage ?? null)}</span>
+            <span>风险率 {fmtPct(s.data.margin_ratio_pct, { decimals: 2 })}</span>
+          </summary>
+          <div className={details}>
+            {s.data.qty_after != null && <p>持仓数量 {fmtQty(s.data.qty_before)} → {fmtQty(s.data.qty_after)}</p>}
+            {s.data.positions?.map(p => (
+              <div key={p.lifecycle_id} className="mb-1 flex flex-wrap gap-x-3">
+                <span>{p.symbol} {p.side === 'LONG' ? '多' : '空'} {fmtQty(p.quantity)}</span>
+                <span>均价 {fmtPrice(p.entry)} · 标记价 {fmtPrice(p.mark)}</span>
+                <span>浮盈亏 {money(p.floating)}</span>
+              </div>
+            ))}
+            <p>采集 {fmtUtc8(s.collected_at)} · 参考权益采集 {fmtUtc8(s.balance_at)}</p>
+            <p>钱包 {fmtUsd(s.data.wallet_balance)} · 本金 {fmtUsd(s.data.round_principal)} · 强平缓冲 {fmtUsd(s.data.liquidation_buffer)}</p>
+            <p>组合距强平 ↓ {fmtPct(s.data.liquidation_down_pct, { decimals: 2 })}　↑ {fmtPct(s.data.liquidation_up_pct, { decimals: 2 })}</p>
+          </div>
+        </details>
+      ))}
+      <Pages page={page} total={data.total} change={setPage} />
+    </>
+  );
+}
+
+function RoundSummary({ cycle }: { cycle: Round }) {
+  return (
+    <div className={`${details} num flex flex-wrap gap-x-5 gap-y-1`}>
+      <span>{cycle.end ? '已结束' : '持仓中'} · {cycle.positions} 个仓位</span>
+      <span>初始 {fmtUsd(cycle.round_initial)}</span>
+      <span>追加 {fmtUsd(cycle.round_deposits)} · {cycle.deposit_count} 笔</span>
+      <span>提现 {fmtUsd(cycle.round_withdrawals)}</span>
+      <span>{cycle.principal_estimated && '估算'}本金 {fmtUsd(cycle.round_principal)}</span>
+      <span>本轮盈亏 {money(cycle.pnl)} {cycle.pnl_pct != null && fmtPct(cycle.pnl_pct, { signed: true, decimals: 2 })}</span>
+    </div>
+  );
+}
+
+export function TradeRecordsSection({ traderId, tzLabel }: { traderId: string; tzLabel: string }) {
+  const [section, setSection] = useState<Section>('timeline');
+  const [page, setPage] = useState(1);
+  const [symbol, setSymbol] = useState('');
+  const [side, setSide] = useState('');
+  const [raw, setRaw] = useState(false);
+  const [unmatched, setUnmatched] = useState(false);
+  const [cycleId, setCycleId] = useState('');
+  const [direction, setDirection] = useState('');
+  const { data: cycles = [] } = useQuery({
+    queryKey: ['ledger', traderId, 'rounds'], queryFn: () => api.getRounds(traderId), refetchInterval: refresh,
+  });
+  const cycle = cycles.find(c => String(c.start_ms) === cycleId) ?? (section === 'closed' ? undefined : cycles[0]);
+  const showCycle = section === 'timeline' || section === 'closed' || section === 'snapshots';
+  const timeline = section === 'timeline';
+  const trades = section === 'trades';
+  const params: Record<string, string> = { page: String(page), timeline: String(timeline) };
+  if (trades && symbol) params.symbol = symbol;
+  if (trades && side) params.side = side;
+  if (timeline && cycle) params.cycle = String(cycle.start_ms);
+  const ledger = useQuery({
+    queryKey: ['ledger', traderId, params], queryFn: () => api.getLedger(traderId, params),
+    enabled: timeline || (trades && !raw), refetchInterval: refresh,
+  });
+  const orders = useQuery({
+    queryKey: ['trader-orders', traderId, symbol, side, page, unmatched],
+    queryFn: () => api.getOrders(traderId, { symbol, side, page, page_size: size, unmatched }),
+    enabled: trades && raw, refetchInterval: refresh,
+  });
+  const closed = useQuery({
+    queryKey: ['trader-closed-positions', traderId, cycleId, page],
+    queryFn: () => api.getClosedPositions(traderId, size, page, cycleId), enabled: section === 'closed', refetchInterval: refresh,
+  });
+  const cash = useQuery({
+    queryKey: ['trader-transfers', traderId, direction, page],
+    queryFn: () => api.getTransfers(traderId, { direction, page, page_size: size }),
+    enabled: section === 'transfers', refetchInterval: refresh,
+  });
+  const active = section === 'closed' ? closed : section === 'transfers' ? cash : trades && raw ? orders : ledger;
+  const total = active.data?.total ?? 0;
+  const symbols = raw ? orders.data?.symbols : ledger.data?.symbols;
+  return (
+    <section className="surface-card overflow-hidden">
+      <div className="flex flex-wrap gap-1 border-b border-[#E6DFD8] bg-[#F5F0E8] px-3 py-2.5">
+        {(Object.keys(sections) as Section[]).map(key => (
+          <button key={key} aria-pressed={section === key} onClick={() => { setSection(key); setPage(1); }}
+            className={`rounded-[7px] px-3 py-1.5 cursor-pointer text-[13px] ${section === key ? 'bg-[#181715] text-[#FAF9F5]' : 'hover:bg-white'}`}>
+            {sections[key]}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-b border-[#EBE6DF] px-4 py-2">
+        {showCycle && cycles.length > 0 && (
+          <select className={control + ' max-w-full'} aria-label="资金周期" value={cycle?.start_ms ?? ''} onChange={e => { setCycleId(e.target.value); setPage(1); }}>
+            {section === 'closed' && <option value="">全部资金周期</option>}
+            {cycles.map(c => <option key={c.start_ms} value={c.start_ms}>{fmtUtc8(c.start)} — {c.end ? fmtUtc8(c.end) : '至今'}</option>)}
+          </select>
+        )}
+        {trades && <>
+          <select className={control} aria-label="合约" value={symbol} onChange={e => { setSymbol(e.target.value); setPage(1); }}>
+            <option value="">全部合约</option>
+            {symbols?.map(s => <option key={s}>{s}</option>)}
+          </select>
+          <select className={control} aria-label="成交方向" value={side} onChange={e => { setSide(e.target.value); setPage(1); }}>
+            <option value="">全部方向</option><option value="BUY">买入</option><option value="SELL">卖出</option>
+          </select>
+          <label className="flex items-center gap-2 text-[12px]">
+            <input type="checkbox" checked={!raw} onChange={e => { setRaw(!e.target.checked); setUnmatched(false); setPage(1); }} className="accent-[#CC785C]" />
+            合并{ledger.data && ` ${ledger.data.window_seconds / 60} 分钟`}碎单
+          </label>
+          {!raw && !!ledger.data?.unmatched && (
+            <button className="cursor-pointer text-[12px] text-[#97533E] underline underline-offset-2"
+              onClick={() => { setRaw(true); setUnmatched(true); setPage(1); }}>
+              查看 {ledger.data.unmatched} 笔待匹配成交
+            </button>
+          )}
+          {raw && (
+            <label className="flex items-center gap-2 text-[12px]">
+              <input type="checkbox" checked={unmatched} onChange={e => { setUnmatched(e.target.checked); setPage(1); }} className="accent-[#CC785C]" />
+              仅待匹配
+            </label>
+          )}
+          {raw && unmatched && <span className={small}>成交缺少完整开平记录或仓位数量尚未核对。</span>}
+        </>}
+        {section === 'transfers' && (
+          <select className={control} aria-label="划转方向" value={direction} onChange={e => { setDirection(e.target.value); setPage(1); }}>
+            <option value="">全部划转</option><option value="DEPOSIT">仅转入</option><option value="WITHDRAW">仅转出</option>
+          </select>
+        )}
+        <span className={`ml-auto ${small}`}>{section !== 'snapshots' && active.data && `${total} 条 · `}{tzLabel}</span>
+      </div>
+      {showCycle && cycle && <RoundSummary cycle={cycle} />}
+      {section === 'snapshots' ? (
+        cycle ? <SnapshotRows key={cycle.start_ms} traderId={traderId} cycle={cycle.start_ms} /> : <p className={empty}>暂无资金周期</p>
+      ) : active.isError ? <p className={empty}>记录读取失败，<button onClick={() => void active.refetch()} className="underline">重新读取</button></p>
+        : active.isLoading ? <p className={empty}>正在读取…</p>
+        : !active.data?.items.length ? <p className={empty}>暂无匹配记录</p>
+        : section === 'closed' ? <ClosedRows traderId={traderId} rows={closed.data?.items ?? []} />
+        : section === 'transfers' ? cash.data?.items.map(t => <CashRow key={t.id} cash={t} />)
+        : trades && raw ? <RawOrders orders={orders.data?.items ?? []} />
+        : <LedgerRows items={ledger.data?.items ?? []} />}
+      {section !== 'snapshots' && <Pages page={page} total={total} change={setPage} />}
     </section>
   );
 }

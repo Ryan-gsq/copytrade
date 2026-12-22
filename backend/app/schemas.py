@@ -205,7 +205,32 @@ class QuietHoursUpdate(BaseModel):
 # === Traders & Positions ===
 
 
-class ActivePositionOut(BaseModel):
+class LifecycleOut(BaseModel):
+    status: Literal["OPEN", "CLOSED", "CONFIRMED", "DISCREPANCY"]
+    round_start: str | None
+    first_qty: str | None
+    first_price: str | None
+    first_notional: str | None
+    extreme_source: str | None
+    max_open_interest: str
+    peak_notional: str
+    add_count: int
+    reduce_count: int
+    adverse_count: int
+    last_trade: str | None
+    fill_pnl: str | None
+    report_pnl: str | None
+    difference: str | None
+    lifetime_pnl: str | None
+    max_underwater_ms: int
+    max_leverage: str | None
+    closest_pct: str | None
+    closest_at: str | None
+    giveback: str | None
+    rebound: str | None
+
+
+class ActivePositionOut(LifecycleOut):
     symbol: str
     position_side: str
     lifecycle_id: str
@@ -236,7 +261,7 @@ class ActivePositionOut(BaseModel):
     mae_at: str
 
 
-class ClosedPositionOut(BaseModel):
+class ClosedPositionOut(LifecycleOut):
     lifecycle_id: str
     symbol: str
     position_side: str
@@ -244,7 +269,6 @@ class ClosedPositionOut(BaseModel):
     isolated: bool
     avg_cost: str
     avg_close_price: str
-    max_open_interest: str
     closed_volume: str
     realized_pnl: str
     roi_pct: str
@@ -260,6 +284,7 @@ class ClosedPositionOut(BaseModel):
 
 
 class OrderRecordOut(BaseModel):
+    matched: bool
     id: str
     source_id: str
     symbol: str
@@ -294,8 +319,8 @@ class TransferOut(BaseModel):
     amount: str
     from_account: str | None = None
     to_account: str | None = None
-    equity_before: str | None = None
-    equity_ratio_pct: str | None = None
+    principal_before: str | None = None
+    principal_ratio_pct: str | None = None
     floating_pnl_at_time: str | None = None
     in_position_flag: bool
     context_tags: list[str]
@@ -310,7 +335,37 @@ class TransfersPageOut(BaseModel):
     page_size: int
 
 
-class TraderSummaryOut(BaseModel):
+class PortfolioOut(BaseModel):
+    estimated_balance: str
+    wallet_balance: str
+    round_initial: str | None
+    round_deposits: str
+    round_withdrawals: str
+    round_principal: str | None
+    principal_estimated: bool
+    round_realized_pnl: str | None
+    round_pnl: str | None
+    round_pnl_pct: str | None
+    floating_pnl: str
+    floating_pnl_pct: str | None
+    total_notional: str
+    net_exposure: str
+    one_pct_down_pnl: str
+    deposit_count: int
+    deposit_multiple: str | None
+    net_transfer: str
+    nominal_leverage: str | None
+
+
+class PortfolioRiskOut(BaseModel):
+    margin_ratio_pct: str | None
+    liquidation_buffer: str | None
+    liquidation_down_pct: str | None
+    liquidation_up_pct: str | None
+    portfolio_liquidation_reason: str | None
+
+
+class TraderSummaryOut(PortfolioOut):
     id: str
     exchange: str
     portfolio_id: str
@@ -323,7 +378,6 @@ class TraderSummaryOut(BaseModel):
     profit_sharing_rate: str
     start_time: str | None = None
     margin_balance: str
-    estimated_balance: str
     copy_aum: str
     copier_pnl: str
     current_copy_count: int
@@ -334,9 +388,7 @@ class TraderSummaryOut(BaseModel):
     roi_30d: str
     mdd_30d: str
     win_rate_30d: str
-    floating_pnl: str
     active_position_count: int
-    nominal_leverage: str
     in_position_deposit_ratio_pct: str
     sync_status: str
     paused: bool
@@ -359,7 +411,7 @@ class TraderSummaryOut(BaseModel):
     created_at: str
 
 
-class TraderDetailOut(TraderSummaryOut):
+class TraderDetailOut(TraderSummaryOut, PortfolioRiskOut):
     description: str | None = None
     positions: list[ActivePositionOut]
     sampling_note: str = "最大浮盈 / 浮亏（MFE / MAE）已结合币安 K 线高低点回补，并在持仓期间按 1s 标记价持续刷新极值。"

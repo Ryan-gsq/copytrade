@@ -9,15 +9,16 @@ from app.config import Settings
 from app.db import immediate_transaction, now_ms
 from app.main import create_app
 from app.models import (
-    ActivePosition,
-    ClosedPosition,
+    AccountSnapshot,
     CopyistLifecycle,
     DailyEquityCashflow,
     FeedEvent,
     NotificationTarget,
+    Operation,
     OrderRecord,
     OutboxTask,
-    PendingMergeWindow,
+    Position,
+    PositionReport,
     ProjectionHead,
     ProjectionRun,
     ProxyNode,
@@ -27,6 +28,7 @@ from app.models import (
     SubscriptionOverride,
     SyncState,
     Trader,
+    TradingRound,
     TransferContextProjection,
     TransferRecord,
 )
@@ -136,6 +138,10 @@ def test_demo_seed_endpoints(tmp_path: Path) -> None:
         nomal = tc.get("/api/traders/binance:demo-nomal").json()
         assert len(nomal["positions"]) == 2
         assert nomal["positions"][0]["mfe_pct"]
+        summary = next(t for t in traders if t["id"] == nomal["id"])
+        assert nomal["round_principal"] and nomal["principal_estimated"]
+        for key in ("round_principal", "round_pnl_pct", "floating_pnl_pct", "nominal_leverage"):
+            assert nomal[key] == summary[key]
 
         eq = tc.get("/api/traders/binance:demo-nomal/equity-cashflow?range=30D").json()
         assert len(eq["points"]) == 19
@@ -215,7 +221,7 @@ def test_delete_trader_purges_all_associated_data(tmp_path: Path) -> None:
             s.flush()
             for tid in (del_id, keep_id):
                 s.add(
-                    ActivePosition(
+                    Position(
                         trader_id=tid,
                         symbol="BTCUSDT",
                         position_side="LONG",
@@ -230,7 +236,8 @@ def test_delete_trader_purges_all_associated_data(tmp_path: Path) -> None:
                     )
                 )
                 s.add(
-                    ClosedPosition(
+                    Position(
+                        source="binance",
                         trader_id=tid,
                         lifecycle_id=f"closed:{tid}",
                         symbol="ETHUSDT",
@@ -272,17 +279,18 @@ def test_delete_trader_purges_all_associated_data(tmp_path: Path) -> None:
                     )
                 )
                 s.add(
-                    PendingMergeWindow(
-                        trader_id=tid,
-                        symbol="BTCUSDT",
-                        position_side="LONG",
-                        action="ADD",
-                        started_at_ms=ts,
-                        flush_at_ms=ts + 5000,
-                        last_event_at_ms=ts,
-                        qty_before="1",
-                        qty_after="2",
-                        avg_price="50000",
+                    Operation(
+                        trader_id=tid, id="op", lifecycle_id=f"lc:{tid}", symbol="BTCUSDT", position_side="LONG",
+                        side="BUY", action="ADD", started_at_ms=ts, ended_at_ms=ts, qty_before="1",
+                        qty_after="2", avg_price="50000", quote_value="50000", parts_json="[]",
+                    )
+                )
+                s.add(TradingRound(trader_id=tid, started_at_ms=ts, closed_at_ms=0, opening_balance="10000"))
+                s.add(PositionReport(trader_id=tid, source_id=f"rep:{tid}", observed_at_ms=ts, payload_json="{}"))
+                s.add(
+                    AccountSnapshot(
+                        trader_id=tid, round_start_ms=ts, as_of_ms=ts, collected_at_ms=ts,
+                        balance_at_ms=ts, reason="poll", reference=f"snap:{tid}", estimated=False, data_json="{}",
                     )
                 )
                 s.add(
@@ -371,13 +379,15 @@ def test_delete_trader_purges_all_associated_data(tmp_path: Path) -> None:
             assert s.get(Trader, del_id) is None
             assert s.get(Trader, keep_id) is not None
             for model in (
-                ActivePosition,
-                ClosedPosition,
+                Position,
                 OrderRecord,
                 TransferRecord,
                 DailyEquityCashflow,
                 CopyistLifecycle,
-                PendingMergeWindow,
+                Operation,
+                TradingRound,
+                PositionReport,
+                AccountSnapshot,
                 RiskRule,
                 RiskState,
                 RiskHistory,
@@ -388,7 +398,7 @@ def test_delete_trader_purges_all_associated_data(tmp_path: Path) -> None:
                 ProjectionHead,
             ):
                 assert s.scalar(select(func.count()).select_from(model).where(model.trader_id == del_id)) == 0
-                assert s.scalar(select(func.count()).select_from(model).where(model.trader_id == keep_id)) == 1
+                assert s.scalar(select(func.count()).select_from(model).where(model.trader_id == keep_id)) == (2 if model is Position else 1)
             assert s.scalar(select(func.count()).select_from(OutboxTask).where(OutboxTask.event_id == f"evt:{del_id}")) == 0
             assert s.scalar(select(func.count()).select_from(OutboxTask).where(OutboxTask.event_id == f"evt:{keep_id}")) == 1
             assert s.scalar(select(func.count()).select_from(TransferContextProjection)) == 1

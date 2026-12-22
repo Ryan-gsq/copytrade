@@ -42,7 +42,7 @@ export function FeedPage() {
   };
 
   const items = feed?.items ?? [];
-  const currentSelected = activeEvent ?? items[0] ?? null;
+  const currentSelected = items.find(item => item.id === activeEvent?.id) ?? items[0] ?? null;
 
   const handleSelect = (ev: FeedEvent) => {
     if (window.innerWidth < 1024) {
@@ -57,7 +57,7 @@ export function FeedPage() {
       <div>
         <h1 className="text-[28px] md:text-[30px] leading-tight">统一动态时间线</h1>
         <p className="text-[13px] text-[#6C6A64] mt-0.5">
-          同时命中多个开关的事件合并为单行展示并叠加徽章；同一接收目标严格只投递一次。
+          首笔操作即时显示，同一仓位连续加仓或减仓时更新原动态。
         </p>
       </div>
 

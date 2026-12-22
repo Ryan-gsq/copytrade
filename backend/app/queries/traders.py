@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 
 from ..domain.types import to_decimal
 from ..models import (
-    ActivePosition,
     FeedEvent,
+    Position,
     ProjectionHead,
     RiskRule,
     RiskState,
@@ -27,8 +27,8 @@ def list_trader_summaries(session: Session, *, sort: str = "risk") -> list[Trade
         return []
     tids = [t.id for t in traders]
 
-    pos_by_trader: dict[str, list[ActivePosition]] = defaultdict(list)
-    for pos in session.scalars(select(ActivePosition).where(ActivePosition.trader_id.in_(tids))).all():
+    pos_by_trader: dict[str, list[Position]] = defaultdict(list)
+    for pos in session.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id.in_(tids))).all():
         pos_by_trader[pos.trader_id].append(pos)
 
     tr_by_trader = load_transfer_summary_rows(session, tids)

@@ -28,6 +28,8 @@ export function useSSE(enabled: boolean) {
         const parsed = JSON.parse((evt as MessageEvent).data) as FeedEvent;
         setLastEvent(parsed);
         void qc.invalidateQueries({ queryKey: ['feed'] });
+        void qc.invalidateQueries({ queryKey: ['event-landing', parsed.id] });
+        void qc.invalidateQueries({ queryKey: ['ledger', parsed.trader_id] });
         void qc.invalidateQueries({ queryKey: ['traders'] });
         if (parsed.trader_id) {
           void qc.invalidateQueries({ queryKey: ['trader', parsed.trader_id] });

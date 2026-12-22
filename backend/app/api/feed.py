@@ -99,13 +99,16 @@ def _global_proxy_urls(sf: Any, secret_key: str) -> list[str | None]:
         return [p.url for p in candidate_proxies_global(session, secret_key)]
 
 
-def _live_portfolio_payload(sf: Any, trader_id: str, prices: dict[str, str]) -> tuple[str | None, list[dict[str, Any]]] | None:
+def _live_portfolio_payload(sf: Any, trader_id: str, prices: dict[str, str]) -> dict[str, Any] | None:
     with sf() as session:
         trader = session.get(Trader, trader_id)
         if trader is None or trader.paused:
             return None
-        equity, positions = portfolio_positions(session, trader, prices)
-        return d_str(equity, 2), [p.model_dump() for p in positions]
+        portfolio, risk, positions = portfolio_positions(session, trader, prices)
+        return {
+            **portfolio.model_dump(), **risk.model_dump(),
+            "positions": [p.model_dump() for p in positions],
+        }
 
 
 def _attach_deliveries(session: Session, events: list[FeedEvent]) -> list[FeedEventOut]:
@@ -283,7 +286,7 @@ async def stream_prices(
                 if trader_id and payload_prices:
                     live_res = await asyncio.to_thread(_live_portfolio_payload, sf, trader_id, payload_prices)
                     if live_res is not None:
-                        payload["equity"], payload["positions"] = live_res
+                        payload.update(live_res)
                 yield f"event: prices\ndata: {json.dumps(payload)}\n\n"
                 await asyncio.sleep(1.0)
         finally:
@@ -312,7 +315,7 @@ def get_event_landing(
     ev_out = _attach_deliveries(session, [ev])[0]
     trader = session.get(Trader, ev.trader_id)
     trader_out = trader_to_summary(session, trader) if trader is not None else None
-    positions = portfolio_positions(session, trader)[1] if trader is not None else []
+    positions = portfolio_positions(session, trader)[2] if trader is not None else []
     cf = compute_in_position_deposit_stats(load_transfer_summary_rows(session, [ev.trader_id]).get(ev.trader_id, []))
     return EventLandingOut(
         event=ev_out,

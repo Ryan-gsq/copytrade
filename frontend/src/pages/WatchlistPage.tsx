@@ -17,7 +17,7 @@ import type { TraderSummary } from '../api/types';
 import { StatusPill, TopicBadge } from '../components/Badges';
 import { EventRow } from '../components/EventRow';
 import { KpiCard } from '../components/KpiCard';
-import { fmtPct, fmtRelative, fmtUsd, pnlColor, toNum } from '../lib/format';
+import { fmtLeverage, fmtPct, fmtRelative, fmtUsd, pnlColor, toNum } from '../lib/format';
 
 export function WatchlistPage() {
   const qc = useQueryClient();
@@ -57,6 +57,7 @@ export function WatchlistPage() {
         'trader-equity',
         'trader-analytics',
         'trader-transfers',
+        'ledger',
         'trader-orders',
         'trader-closed-positions',
         'trader-risk-history',
@@ -102,8 +103,8 @@ export function WatchlistPage() {
           >
             <option value="risk">按风险与状态排序</option>
             <option value="recent">按最近变动排序</option>
-            <option value="pnl">按实时浮盈亏排序</option>
-            <option value="leverage">按名义杠杆排序</option>
+            <option value="pnl">按浮盈亏 / 占本金排序</option>
+            <option value="leverage">按实际杠杆排序</option>
             <option value="pnl30">按 30D PnL 排序</option>
           </select>
           <div className="hidden sm:inline-flex rounded-[8px] border border-[#E6DFD8] bg-white p-0.5">
@@ -210,8 +211,8 @@ export function WatchlistPage() {
                       <tr className="bg-[#F5F0E8] border-b border-[#E6DFD8] text-[11.5px] font-medium text-[#6C6A64]">
                         <th className="py-2.5 px-4">交易员 / 状态</th>
                         <th className="py-2.5 px-3 text-right">估算权益</th>
-                        <th className="py-2.5 px-3 text-right">实时浮盈亏</th>
-                        <th className="py-2.5 px-3 text-right">杠杆 / 持仓补金</th>
+                        <th className="py-2.5 px-3 text-right">浮盈亏 / 占本金</th>
+                        <th className="py-2.5 px-3 text-right">实际杠杆 / 持仓补金</th>
                         <th className="py-2.5 px-3">最近变动</th>
                         <th className="py-2.5 px-3">线路</th>
                         <th className="py-2.5 px-3 text-right">操作</th>
@@ -262,7 +263,9 @@ export function WatchlistPage() {
                                 {fmtUsd(t.estimated_balance, { compact: true })}
                               </div>
                               <div className="num text-[11px] text-[#8E8B82]">
-                                30D {fmtUsd(t.pnl_30d, { signed: true, compact: true })}
+                                {t.active_position_count > 0
+                                  ? `${t.principal_estimated ? '估算' : ''}本金 ${fmtUsd(t.round_principal, { compact: true })}`
+                                  : `30D ${fmtUsd(t.pnl_30d, { signed: true, compact: true })}`}
                               </div>
                             </td>
                             <td className={`py-3 px-3 text-right ${isStale ? 'opacity-75' : ''}`}>
@@ -270,12 +273,12 @@ export function WatchlistPage() {
                                 {fmtUsd(t.floating_pnl, { signed: true, compact: true })}
                               </div>
                               <div className="num text-[11px] text-[#8E8B82]">
-                                {t.active_position_count} 仓{!t.position_show && t.active_position_count > 0 ? ' (推算)' : ''}
+                                {fmtPct(t.floating_pnl_pct, { signed: true, decimals: 2 })} · {t.active_position_count} 仓{!t.position_show && t.active_position_count > 0 ? ' (推算)' : ''}
                               </div>
                             </td>
                             <td className="py-3 px-3 text-right">
                               <div className={`num text-[13px] font-medium ${toNum(t.nominal_leverage) >= 5 ? 'text-[#B87414]' : 'text-[#141413]'}`}>
-                                {toNum(t.nominal_leverage).toFixed(1)}x
+                                {fmtLeverage(t.nominal_leverage)}
                               </div>
                               <div className={`num text-[11px] ${ratioHigh ? 'text-[#C64545] font-medium' : 'text-[#8E8B82]'}`}>
                                 补金 {fmtPct(t.in_position_deposit_ratio_pct)}
@@ -458,15 +461,17 @@ function TraderCard({
         <div>
           <div className="text-[11px] text-[#8E8B82]">估算权益</div>
           <div className="num text-[13.5px] font-medium text-[#141413] mt-0.5">{fmtUsd(t.estimated_balance, { compact: true })}</div>
+          {t.active_position_count > 0 && <div className="num text-[11px] text-[#6C6A64]">{t.principal_estimated ? '估算' : ''}本金 {fmtUsd(t.round_principal, { compact: true })}</div>}
         </div>
         <div>
-          <div className="text-[11px] text-[#8E8B82]">实时浮盈亏</div>
+          <div className="text-[11px] text-[#8E8B82]">浮盈亏 / 占本金</div>
           <div className={`num text-[13.5px] font-medium mt-0.5 ${pnlColor(t.floating_pnl)}`}>{fmtUsd(t.floating_pnl, { signed: true, compact: true })}</div>
+          <div className="num text-[11px] text-[#6C6A64]">{fmtPct(t.floating_pnl_pct, { signed: true, decimals: 2 })}</div>
         </div>
         <div>
-          <div className="text-[11px] text-[#8E8B82]">杠杆 / 补金</div>
+          <div className="text-[11px] text-[#8E8B82]">实际杠杆 / 补金</div>
           <div className="num text-[13px] text-[#141413] mt-0.5">
-            {toNum(t.nominal_leverage).toFixed(1)}x · {fmtPct(t.in_position_deposit_ratio_pct, { decimals: 0 })}
+            {fmtLeverage(t.nominal_leverage)} · {fmtPct(t.in_position_deposit_ratio_pct, { decimals: 0 })}
           </div>
         </div>
       </Link>

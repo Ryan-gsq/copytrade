@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import event, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from alembic import command
 from app import models  # noqa: F401
 from app.adapters.market_ws import MarkPriceCache
 from app.config import Settings
@@ -24,11 +23,11 @@ from app.domain.identity import PortfolioKey
 from app.domain.types import PositionSnapshotItem, TransferFact
 from app.main import create_app
 from app.models import (
-    ActivePosition,
     AppSecret,
     FeedEvent,
     NotificationTarget,
     OutboxTask,
+    Position,
     ProjectionHead,
     ProjectionRun,
     SyncState,
@@ -50,13 +49,12 @@ from app.services.credentials import (
     VAPID_PUBLIC_SECRET,
     load_stored_password_hash,
 )
-from app.services.ingest import flush_due_merge_windows, ingest_position_snapshot, ingest_transfers
+from app.services.ingest import ingest_position_snapshot, ingest_transfers
 from app.services.outbox import OutboxDispatcher
 from app.storage.base import Base
 from app.storage.migrations import (
     SchemaAdoptionError,
     adopt_and_upgrade,
-    make_alembic_config,
     run_sqlite_integrity_check,
 )
 from app.storage.progress import (
@@ -156,9 +154,8 @@ def test_add_then_reduce_inside_merge_window_no_unique_error(session_factory: se
             one_way_symbols=set(),
             at_ms=base_ts + 2_000,
             historical=False,
-            merge_window_seconds=15,
         )
-        # REDUCE to 1.5 BTC inside the SAME 15s window (must reuse row in place, no IntegrityError)
+        # An opposite action closes the aggregation window.
         ingest_position_snapshot(
             session,
             trader_id=tid,
@@ -166,9 +163,7 @@ def test_add_then_reduce_inside_merge_window_no_unique_error(session_factory: se
             one_way_symbols=set(),
             at_ms=base_ts + 5_000,
             historical=False,
-            merge_window_seconds=15,
         )
-        flush_due_merge_windows(session, current_ms=base_ts + 30_000)
 
         events = list(session.scalars(select(FeedEvent).where(FeedEvent.trader_id == tid).order_by(FeedEvent.seq.asc())).all())
         actions = [e.action for e in events]
@@ -310,7 +305,7 @@ def test_estimated_position_transfer_does_not_fire_confirmed_risk(session_factor
     with session_factory() as session, immediate_transaction(session):
         t = _add_trader(session, pos_show=False)
         session.add(
-            ActivePosition(
+            Position(
                 trader_id=t.id,
                 symbol="BTCUSDT",
                 position_side="LONG",
@@ -354,8 +349,8 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
     empty_eng = create_db_engine(Settings(database_path=str(tmp_path / "empty.sqlite3"), secret_key="k"))
     try:
         r = adopt_and_upgrade(empty_eng)
-        assert r.current_revision == "0007_audit_cleanup"
-        assert r.table_count == 25
+        assert r.current_revision == "0001_initial"
+        assert r.table_count == 27
         ok, fk = run_sqlite_integrity_check(empty_eng)
         assert ok and fk == 0
         with empty_eng.connect() as conn:
@@ -363,27 +358,11 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
             assert diffs == [], f"Unexpected Alembic diffs: {diffs}"
         # Idempotent double upgrade
         r2 = adopt_and_upgrade(empty_eng)
-        assert r2.stamped_revision is None and r2.current_revision == "0007_audit_cleanup"
+        assert r2.previous_revision == "0001_initial" and r2.current_revision == "0001_initial"
     finally:
         empty_eng.dispose()
 
-    # 2. Unversioned B21 & B22 DBs adopt accurately
-    for baseline in ("0001_initial", "0002_order_records"):
-        b_eng = create_db_engine(Settings(database_path=str(tmp_path / f"{baseline}.sqlite3"), secret_key="k"))
-        try:
-            with b_eng.connect() as conn:
-                cfg = make_alembic_config()
-                cfg.attributes["connection"] = conn
-                command.upgrade(cfg, baseline)
-                conn.execute(text("DROP TABLE alembic_version"))
-                conn.commit()
-            rep = adopt_and_upgrade(b_eng)
-            assert rep.stamped_revision == baseline
-            assert rep.current_revision == "0007_audit_cleanup"
-        finally:
-            b_eng.dispose()
-
-    # 3. Mutated unversioned DB is refused
+    # 2. Mutated unversioned DB is refused
     m_eng = create_db_engine(Settings(database_path=str(tmp_path / "mutated.sqlite3"), secret_key="k"))
     try:
         with m_eng.connect() as conn:
@@ -525,7 +504,8 @@ async def test_hidden_trader_live_replay_and_notifications(
     with session_factory() as session:
         events = list(session.scalars(select(FeedEvent).order_by(FeedEvent.seq)))
         assert [e.action for e in events] == [
-            "CLOSE", "OPEN", "RISK_BREACH", "RISK_BREACH", "DEPOSIT", "WITHDRAW", "ADD", "REDUCE", "REVERSE", "CLOSE",
+            "CLOSE", "OPEN", "RISK_BREACH", "RISK_BREACH", "DEPOSIT", "WITHDRAW", "ADD", "REDUCE",
+            "CLOSE", "OPEN", "RISK_RECOVERED", "RISK_RECOVERED", "CLOSE",
         ]
         assert events[4].has_risk and "推算" in str(events[4].risk_reason)
         assert not events[5].has_risk
@@ -566,7 +546,7 @@ def test_hidden_replay_guards_and_hedge_mode(session_factory: sessionmaker[Sessi
         assert [(e.action, e.position_side) for e in events] == [
             ("OPEN", "LONG"), ("OPEN", "SHORT"), ("CLOSE", "LONG")
         ]
-        assert session.scalar(select(ActivePosition.position_side)) == "SHORT"
+        assert session.scalar(select(Position.position_side).where(Position.closed_at_ms == 0)) == "SHORT"
         # A public snapshot after the mode switch establishes a new baseline.
         ingest_position_snapshot(session, trader_id=tid, items=[], one_way_symbols=set(), at_ms=ts + 1000)
         assert session.scalar(select(func.count(FeedEvent.seq))) == 3
@@ -652,7 +632,7 @@ def test_watchlist_query_count_constant_for_30_traders(session_factory: sessionm
             tid = f"binance:{1000000000000000100 + i}"
             t = _add_trader(session, tid)
             session.add(
-                ActivePosition(
+                Position(
                     trader_id=tid,
                     symbol="BTCUSDT",
                     position_side="LONG",

@@ -28,9 +28,9 @@ from ..domain.analytics import (
 from ..domain.identity import is_demo_trader_id
 from ..domain.types import ZERO, d_str, format_tz_label, ms_to_utc_date, resolve_tz, to_decimal
 from ..models import (
-    ClosedPosition,
     CopyistLifecycle,
     DailyEquityCashflow,
+    Position,
     Trader,
 )
 from ..schemas import (
@@ -152,22 +152,19 @@ def get_trader_equity_cashflow(
 
 
 def _period_performance(t: Trader, period: str) -> dict[str, Decimal]:
-    """Use only metrics from the requested Binance window, including pre-upgrade caches."""
+    """Use only metrics from the requested Binance window."""
     try:
         cache = json.loads(t.performance_json or "{}")
     except ValueError:
         cache = {}
     raw = cache.get(period) if isinstance(cache, dict) else None
-    data = {}
-    if period == "30D":
-        data = {"pnl": to_decimal(t.pnl_30d), "roi": to_decimal(t.roi_30d), "mdd": to_decimal(t.mdd_30d)}
-    elif period == "7D":
-        data = {"pnl": to_decimal(t.pnl_7d)}
-    if isinstance(raw, dict) and raw.get("timeRange", period) == period:
-        for key in ("pnl", "roi", "mdd", "copierPnl"):
-            if raw.get(key) not in (None, ""):
-                data[key] = to_decimal(raw[key])
-    return data
+    if not isinstance(raw, dict) or raw.get("timeRange", period) != period:
+        return {}
+    return {
+        key: to_decimal(raw[key])
+        for key in ("pnl", "roi", "mdd", "copierPnl")
+        if raw.get(key) not in (None, "")
+    }
 
 
 def get_trader_analytics(
@@ -184,11 +181,11 @@ def get_trader_analytics(
     peak_bal = max((to_decimal(d.eod_real_balance) for d in daily if d.date_utc >= cutoff), default=ZERO)
     cf_stats = compute_in_position_deposit_stats(_load_transfer_summary_rows(session, trader_id, window))
     closed = session.scalars(
-        select(ClosedPosition).where(
-            ClosedPosition.trader_id == trader_id,
-            ClosedPosition.source != "snapshot_lifecycle",
-            ClosedPosition.closed_at_ms >= window.start_ms,
-            ClosedPosition.closed_at_ms < window.end_ms,
+        select(Position).where(
+            Position.trader_id == trader_id,
+            Position.source.like("binance%"),
+            Position.closed_at_ms >= window.start_ms,
+            Position.closed_at_ms < window.end_ms,
         )
     )
     copiers = session.scalars(
@@ -214,8 +211,8 @@ def get_trader_analytics(
             opened_at_ms=c.opened_at_ms,
             closed_at_ms=c.closed_at_ms,
             realized_pnl=to_decimal(c.realized_pnl),
-            mfe_pct=to_decimal(c.mfe_pct) if c.mfe_pct is not None else None,
-            mae_pct=to_decimal(c.mae_pct) if c.mae_pct is not None else None,
+            mfe_pct=to_decimal(c.mfe_pct) if c.mfe_at_ms else None,
+            mae_pct=to_decimal(c.mae_pct) if c.mae_at_ms else None,
             mfe_capture_ratio=to_decimal(c.mfe_capture_ratio) if c.mfe_capture_ratio is not None else None,
         )
         for c in closed

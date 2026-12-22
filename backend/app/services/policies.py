@@ -14,7 +14,7 @@ DEFAULT_RISK_RULES: list[dict[str, object]] = [
         "id": "rule:underwater_deposit_pct",
         "metric": "underwater_deposit_pct",
         "name": "浮亏中大额转入",
-        "description": "持仓处于浮亏状态时，单笔外部转入占划转前权益达到阈值触发（按单笔独立判定）。",
+        "description": "浮亏期间，单笔 USDT 转入占划转前本轮本金达到阈值时触发。",
         "unit": "%",
         "comparator": "gte",
         "trigger_value": "10",
@@ -24,8 +24,8 @@ DEFAULT_RISK_RULES: list[dict[str, object]] = [
     {
         "id": "rule:nominal_leverage",
         "metric": "nominal_leverage",
-        "name": "名义杠杆超限",
-        "description": "组合总名义持仓价值除以当前保证金余额达到阈值触发，降至恢复线后重新启用。",
+        "name": "实际杠杆超限",
+        "description": "组合总名义持仓价值除以实时账户权益达到阈值触发，降至恢复线后重新启用。",
         "unit": "x",
         "comparator": "gte",
         "trigger_value": "5",
@@ -35,13 +35,24 @@ DEFAULT_RISK_RULES: list[dict[str, object]] = [
     {
         "id": "rule:open_position_loss_pct",
         "metric": "open_position_loss_pct",
-        "name": "当前持仓浮亏超限",
-        "description": "全部活跃持仓合计未实现亏损占当前账户权益达到阈值触发，浮亏降至恢复线以内或持仓平仓后重新启用。",
+        "name": "持仓浮亏占本金超限",
+        "description": "合计浮亏占本轮投入本金达到阈值时触发，降至恢复线或全部平仓后复位。本金为首仓前权益加本轮累计转入。",
         "unit": "%",
         "comparator": "gte",
         "trigger_value": "20",
         "recover_value": "12",
         "enabled": True,
+    },
+    {
+        "id": "rule:margin_ratio_pct",
+        "metric": "margin_ratio_pct",
+        "name": "接近预估强平线",
+        "description": "全仓维持保证金占实时权益达到阈值时提醒，100% 为预估强平线。缺少可信持仓、行情或档位时暂停判断。",
+        "unit": "%",
+        "comparator": "gte",
+        "trigger_value": "80",
+        "recover_value": "60",
+        "enabled": False,
     },
     {
         "id": "rule:concentration_pct",
@@ -78,7 +89,7 @@ DEFAULT_QUIET_HOURS: dict[str, object] = {
 }
 
 
-HYSTERESIS_METRICS = frozenset({"nominal_leverage", "concentration_pct", "open_position_loss_pct"})
+HYSTERESIS_METRICS = frozenset({"nominal_leverage", "concentration_pct", "open_position_loss_pct", "margin_ratio_pct"})
 
 
 def _parse_strict_decimal(raw: str, *, allow_zero: bool, label: str) -> Decimal:

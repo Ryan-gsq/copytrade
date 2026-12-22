@@ -37,6 +37,10 @@ export function fmtPct(v: string | number | null | undefined, opts: { signed?: b
   return `${sign}${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })}%`;
 }
 
+export function fmtLeverage(value: string | null): string {
+  return value == null ? '—' : `${toNum(value).toFixed(2)}x`;
+}
+
 export function fmtDecimal(v: unknown, minimumFractionDigits = 0, useGrouping = false): string {
   if ((typeof v !== 'number' && typeof v !== 'string') || v === '') return '—';
   const n = Number(v);

@@ -55,13 +55,6 @@ export function TraderDetailPage() {
 
   const [tab, setTab] = useState<TabKey>('positions');
   const [range, setRange] = useState<PerformanceRange>('30D');
-  const [tradeSubTab, setTradeSubTab] = useState<'orders' | 'closed' | 'transfers'>('orders');
-  const [ordSymbol, setOrdSymbol] = useState('');
-  const [ordSide, setOrdSide] = useState('');
-  const [ordFold, setOrdFold] = useState(false);
-  const [ordPage, setOrdPage] = useState(1);
-  const [trDir, setTrDir] = useState<string>('');
-  const [trPage, setTrPage] = useState(1);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const sysTz = useMemo(() => getSystemTimeZone(), []);
   const tzLabel = useMemo(() => getTzLabel(), []);
@@ -95,33 +88,6 @@ export function TraderDetailPage() {
     queryFn: () => api.getAnalytics(traderId, range, sysTz),
     refetchInterval: 30_000,
     enabled: Boolean(traderId) && (tab === 'positions' || tab === 'analytics'),
-  });
-
-  const { data: transfers } = useQuery({
-    queryKey: ['trader-transfers', traderId, trDir, trPage],
-    queryFn: () => api.getTransfers(traderId, { direction: trDir || undefined, page: trPage, page_size: 30 }),
-    refetchInterval: 30_000,
-    enabled: Boolean(traderId) && tab === 'positions',
-  });
-
-  const { data: orders } = useQuery({
-    queryKey: ['trader-orders', traderId, ordSymbol, ordSide, ordPage],
-    queryFn: () =>
-      api.getOrders(traderId, {
-        symbol: ordSymbol || undefined,
-        side: ordSide || undefined,
-        page: ordPage,
-        page_size: 40,
-      }),
-    refetchInterval: 30_000,
-    enabled: Boolean(traderId) && tab === 'positions' && tradeSubTab === 'orders',
-  });
-
-  const { data: closedPositions = [] } = useQuery({
-    queryKey: ['trader-closed-positions', traderId],
-    queryFn: () => api.getClosedPositions(traderId, 500),
-    refetchInterval: 60_000,
-    enabled: Boolean(traderId) && tab === 'positions' && tradeSubTab === 'closed',
   });
 
   const { data: riskHistory = [] } = useQuery({
@@ -169,7 +135,7 @@ export function TraderDetailPage() {
       void qc.invalidateQueries({ queryKey: ['trader', traderId] });
       void qc.invalidateQueries({ queryKey: ['trader-analytics', traderId] });
       void qc.invalidateQueries({ queryKey: ['trader-equity', traderId] });
-      void qc.invalidateQueries({ queryKey: ['trader-transfers', traderId] });
+      void qc.invalidateQueries({ queryKey: ['ledger', traderId] });
       void qc.invalidateQueries({ queryKey: ['trader-orders', traderId] });
       void qc.invalidateQueries({ queryKey: ['trader-closed-positions', traderId] });
       void qc.invalidateQueries({ queryKey: ['trader-risk-history', traderId] });
@@ -184,7 +150,7 @@ export function TraderDetailPage() {
         'trader',
         'trader-equity',
         'trader-analytics',
-        'trader-transfers',
+        'ledger',
         'trader-orders',
         'trader-closed-positions',
         'trader-risk-history',
@@ -375,57 +341,20 @@ export function TraderDetailPage() {
 
       {tab === 'positions' && (
         <PositionsPanel
-          positions={livePrices?.positions ?? trader.positions}
-          equity={toNum(livePrices?.equity ?? trader.estimated_balance)}
+          traderId={traderId}
+          portfolio={livePrices ?? trader}
           live={livePrices}
           tzLabel={tzLabel}
         />
       )}
 
-      {/* Shared 4 Forensic KPIs + Dual Chart for Tabs 1 & 2 */}
-      {tab === 'positions' || tab === 'analytics' ? (
-        <ForensicTopSection
-          analytics={analytics}
-          equity={equity}
-          range={range}
-          onRangeChange={setRange}
-        />
-      ) : null}
+      {tab === 'positions' && (
+        <TradeRecordsSection key={traderId} traderId={traderId} tzLabel={tzLabel} />
+      )}
 
-      {tab === 'positions' ? (
-        <div className="space-y-5">
-          {/* Buy/Sell Orders, Closed Positions & Full Transfer Ledger (Merged Tabs) */}
-          <TradeRecordsSection
-            subTab={tradeSubTab}
-            onSubTabChange={setTradeSubTab}
-            orders={orders}
-            closedPositions={closedPositions}
-            transfers={transfers}
-            symbol={ordSymbol}
-            onSymbolChange={(s) => {
-              setOrdSymbol(s);
-              setOrdPage(1);
-            }}
-            side={ordSide}
-            onSideChange={(s) => {
-              setOrdSide(s);
-              setOrdPage(1);
-            }}
-            fold={ordFold}
-            onFoldChange={setOrdFold}
-            page={ordPage}
-            onPageChange={setOrdPage}
-            trDir={trDir}
-            onTrDirChange={(d) => {
-              setTrDir(d);
-              setTrPage(1);
-            }}
-            trPage={trPage}
-            onTrPageChange={setTrPage}
-            tzLabel={tzLabel}
-          />
-        </div>
-      ) : null}
+      {(tab === 'positions' || tab === 'analytics') && (
+        <ForensicTopSection analytics={analytics} equity={equity} range={range} onRangeChange={setRange} />
+      )}
 
       {/* TAB 2: 深度分析 */}
       {tab === 'analytics' && analytics ? (

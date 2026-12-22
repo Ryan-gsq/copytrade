@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import and_, func, select
@@ -14,15 +13,14 @@ from ..domain.analytics import (
 )
 from ..domain.engine import resolve_effective_topic
 from ..domain.formatter import format_event_numbers
-from ..domain.types import ZERO, TargetSubscription, Topic, d_str, ms_to_iso, to_decimal
-from ..domain.valuation import position_roe_pct
+from ..domain.types import TargetSubscription, Topic, d_str, ms_to_iso, to_decimal
+from ..domain.valuation import percentage, position_roe_pct
 from ..models import (
-    ActivePosition,
-    ClosedPosition,
     FeedEvent,
     NotificationTarget,
     OrderRecord,
     OutboxTask,
+    Position,
     ProjectionHead,
     ProxyNode,
     RiskHistory,
@@ -40,6 +38,8 @@ from ..schemas import (
     FeedEventOut,
     MatrixCellOut,
     OrderRecordOut,
+    PortfolioOut,
+    PortfolioRiskOut,
     ProxyNodeOut,
     RiskHistoryOut,
     RiskRuleOut,
@@ -49,8 +49,9 @@ from ..schemas import (
     TransferOut,
 )
 from ..security import mask_secret
+from .ledger import position_metrics
 from .policies import get_effective_risk_rules
-from .position_risk import ValuedPosition, snapshot_equity, value_portfolio
+from .position_risk import ValuedPosition, capital_for, snapshot_equity, value_portfolio, value_positions
 
 
 def _json_list(raw: str | None) -> list[Any]:
@@ -75,9 +76,13 @@ def _json_dict(raw: str | None) -> dict[str, Any]:
 
 def portfolio_positions(
     session: Session, trader: Trader, prices: dict[str, str] | None = None,
-) -> tuple[Decimal, list[ActivePositionOut]]:
-    equity, positions = value_portfolio(session, trader, prices)
-    return equity, [_position_to_out(p) for p in positions]
+) -> tuple[PortfolioOut, PortfolioRiskOut, list[ActivePositionOut]]:
+    portfolio, risk, positions = value_portfolio(session, trader, prices)
+    return (
+        PortfolioOut.model_validate(portfolio.fields()),
+        PortfolioRiskOut.model_validate(risk.fields(portfolio.equity)),
+        [_position_to_out(p) for p in positions],
+    )
 
 
 def _position_to_out(value: ValuedPosition) -> ActivePositionOut:
@@ -95,6 +100,7 @@ def _position_to_out(value: ValuedPosition) -> ActivePositionOut:
         unrealized_pnl_pct=d_str(position_roe_pct(pnl, pos.quantity, pos.mark, to_decimal(p.leverage)), 2) or "0",
         notional_value=d_str(pos.quantity * pos.mark, 2) or "0",
         **value.fields,
+        **position_metrics(p, pnl),
         is_estimated=p.is_estimated,
         behavior_tags=[str(x) for x in _json_list(p.behavior_tags_json)],
         opened_at=ms_to_iso(p.opened_at_ms) or "",
@@ -108,33 +114,34 @@ def _position_to_out(value: ValuedPosition) -> ActivePositionOut:
     )
 
 
-def closed_position_to_out(c: ClosedPosition) -> ClosedPositionOut:
+def closed_position_to_out(c: Position) -> ClosedPositionOut:
     return ClosedPositionOut(
         lifecycle_id=c.lifecycle_id,
         symbol=c.symbol,
         position_side=c.position_side,
         leverage=c.leverage,
         isolated=c.isolated,
-        avg_cost=c.avg_cost,
+        avg_cost=c.entry_price,
         avg_close_price=c.avg_close_price,
-        max_open_interest=c.max_open_interest,
+        **position_metrics(c),
         closed_volume=c.closed_volume,
         realized_pnl=c.realized_pnl,
         roi_pct=c.roi_pct,
         opened_at=ms_to_iso(c.opened_at_ms) or "",
         closed_at=ms_to_iso(c.closed_at_ms) or "",
-        mfe_pct=c.mfe_pct,
-        mfe_pnl=c.mfe_pnl,
-        mae_pct=c.mae_pct,
-        mae_pnl=c.mae_pnl,
+        mfe_pct=c.mfe_pct if c.mfe_at_ms else None,
+        mfe_pnl=c.mfe_pnl if c.mfe_at_ms else None,
+        mae_pct=c.mae_pct if c.mae_at_ms else None,
+        mae_pnl=c.mae_pnl if c.mae_at_ms else None,
         mfe_capture_ratio=c.mfe_capture_ratio,
         source=c.source,
         behavior_tags=[str(x) for x in _json_list(c.behavior_tags_json)],
     )
 
 
-def order_to_out(o: OrderRecord) -> OrderRecordOut:
+def order_to_out(o: OrderRecord, *, matched: bool = True) -> OrderRecordOut:
     return OrderRecordOut(
+        matched=matched,
         id=str(o.id),
         source_id=o.source_id,
         symbol=o.symbol,
@@ -153,8 +160,6 @@ def order_to_out(o: OrderRecord) -> OrderRecordOut:
 
 
 def transfer_to_out(tr: TransferRecord, ctx: TransferContextProjection | None = None) -> TransferOut:
-    eq_before = ctx.equity_before if ctx is not None else tr.equity_before
-    eq_ratio = ctx.equity_ratio_pct if ctx is not None else tr.equity_ratio_pct
     fpnl = ctx.floating_pnl_at_time if ctx is not None else tr.floating_pnl_at_time
     in_pos = ctx.in_position_flag if ctx is not None else tr.in_position_flag
     tags_raw = ctx.context_tags_json if ctx is not None else tr.context_tags_json
@@ -168,8 +173,8 @@ def transfer_to_out(tr: TransferRecord, ctx: TransferContextProjection | None = 
         amount=tr.amount,
         from_account=tr.from_account,
         to_account=tr.to_account,
-        equity_before=eq_before,
-        equity_ratio_pct=eq_ratio,
+        principal_before=tr.principal_before,
+        principal_ratio_pct=d_str(percentage(to_decimal(tr.amount), to_decimal(tr.principal_before)), 2),
         floating_pnl_at_time=fpnl,
         in_position_flag=in_pos,
         context_tags=[str(x) for x in _json_list(tags_raw)],
@@ -197,6 +202,7 @@ def delivery_to_out(d: OutboxTask) -> DeliveryReceiptOut:
 
 
 def feed_event_to_out(ev: FeedEvent, deliveries: list[OutboxTask]) -> FeedEventOut:
+    payload = _json_dict(ev.payload_json)
     return FeedEventOut(
         seq=ev.seq,
         id=ev.id,
@@ -214,7 +220,7 @@ def feed_event_to_out(ev: FeedEvent, deliveries: list[OutboxTask]) -> FeedEventO
         has_risk=ev.has_risk,
         risk_reason=ev.risk_reason,
         rule_version=ev.rule_version,
-        payload=_json_dict(ev.payload_json),
+        payload=payload,
         evidence=_json_dict(ev.evidence_json),
         occurred_at=ms_to_iso(ev.occurred_at_ms) or "",
         created_at=ms_to_iso(ev.created_at_ms) or "",
@@ -225,15 +231,14 @@ def feed_event_to_out(ev: FeedEvent, deliveries: list[OutboxTask]) -> FeedEventO
 def build_trader_summary(
     t: Trader,
     *,
-    positions: list[ActivePosition],
+    positions: list[Position],
     transfer_rows: list[TransferSummaryRow],
     latest_ev: FeedEvent | None,
     has_active_risk: bool,
 ) -> TraderSummaryOut:
-    fpnl = sum((to_decimal(p.unrealized_pnl) for p in positions), ZERO)
-    notional = sum((to_decimal(p.notional_value) for p in positions), ZERO)
-    margin = snapshot_equity(t)
-    lev = (notional / margin) if margin > ZERO else ZERO
+    portfolio, _, _ = value_positions(
+        t, positions, {}, snapshot_equity(t), capital_for(t, transfer_rows), {}, priced=False,
+    )
     cf = compute_in_position_deposit_stats(transfer_rows)
 
     return TraderSummaryOut(
@@ -249,7 +254,7 @@ def build_trader_summary(
         profit_sharing_rate=t.profit_sharing_rate,
         start_time=ms_to_iso(t.start_time_ms),
         margin_balance=t.margin_balance,
-        estimated_balance=d_str(margin, 2) or "0",
+        **PortfolioOut.model_validate(portfolio.fields()).model_dump(),
         copy_aum=t.copy_aum,
         copier_pnl=t.copier_pnl,
         current_copy_count=t.current_copy_count,
@@ -260,9 +265,7 @@ def build_trader_summary(
         roi_30d=t.roi_30d,
         mdd_30d=t.mdd_30d,
         win_rate_30d=t.win_rate_30d,
-        floating_pnl=d_str(fpnl, 2) or "0",
         active_position_count=len(positions),
-        nominal_leverage=d_str(lev, 2) or "0",
         in_position_deposit_ratio_pct=str(cf["in_position_deposit_ratio_pct"]),
         sync_status="paused" if t.paused else t.sync_status,
         paused=t.paused,
@@ -303,6 +306,7 @@ def load_transfer_summary_rows(
             TransferRecord.direction,
             TransferRecord.trans_type,
             TransferRecord.amount,
+            TransferRecord.coin,
             TransferRecord.floating_pnl_at_time,
             TransferRecord.in_position_flag,
             TransferContextProjection.run_id,
@@ -341,6 +345,7 @@ def load_transfer_summary_rows(
                 direction=r.direction,
                 trans_type=r.trans_type,
                 amount=to_decimal(r.amount),
+                coin=r.coin,
                 floating_pnl=to_decimal(fpnl_raw) if fpnl_raw is not None else None,
                 in_position=in_pos,
             )
@@ -349,7 +354,7 @@ def load_transfer_summary_rows(
 
 
 def trader_to_summary(session: Session, t: Trader) -> TraderSummaryOut:
-    positions = list(session.scalars(select(ActivePosition).where(ActivePosition.trader_id == t.id)).all())
+    positions = list(session.scalars(select(Position).where(Position.closed_at_ms == 0, Position.trader_id == t.id)).all())
     t_rows = load_transfer_summary_rows(session, [t.id]).get(t.id, [])
     latest_ev = session.scalar(
         select(FeedEvent).where(FeedEvent.trader_id == t.id).order_by(FeedEvent.occurred_at_ms.desc(), FeedEvent.seq.desc()).limit(1)

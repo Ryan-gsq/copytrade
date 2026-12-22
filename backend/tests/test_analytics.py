@@ -463,3 +463,14 @@ def test_in_position_deposit_rounds_with_unknown_and_underwater_fpnl() -> None:
     assert resolved["underwater_deposit_count"] == 3
     assert resolved["in_position_deposit_count"] == 4
     assert resolved["averaging_rounds"] == 2
+
+
+def test_kline_excursion_uses_inventory_at_each_candle() -> None:
+    result = compute_excursion_from_klines(
+        klines=[[1000, "100", "110", "95", "105"], [2000, "105", "112", "104", "106"]],
+        side="LONG", avg_cost=Decimal(105), quantity=Decimal(10), leverage=Decimal(1),
+        inventory=[(1000, Decimal(1), Decimal(100)), (2000, Decimal(10), Decimal(105))],
+    )
+    assert result is not None
+    assert result[1:3] == (Decimal(70), 2000)
+    assert result[4:] == (Decimal(-10), 2000)

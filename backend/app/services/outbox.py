@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ..config import Settings
 from ..db import immediate_transaction, now_ms
+from ..domain.formatter import format_event_numbers
 from ..models import FeedEvent, NotificationTarget, OutboxTask, Trader
 from ..ports.channel import ChannelAdapter, PermanentDeliveryError, TransientDeliveryError
 from ..security import InvalidEncryptionKey, decrypt_secret, sanitize_log_text
@@ -38,6 +39,7 @@ class ClaimResult:
 @dataclass
 class ClaimedTask:
     task_id: int
+    lease_expires_at_ms: int
     event_id: str
     target_id: str
     channel: str
@@ -127,6 +129,9 @@ class OutboxDispatcher:
                     except ValueError:
                         cfg = {}
 
+            if task.channel == "telegram" and task.receipt and task.receipt.startswith("tg:msg:"):
+                cfg["edit_message_id"] = task.receipt.split(":")[-1]
+            task.claimed_seq = event.seq
             task.status = "leased"
             task.attempts += 1
             task.lease_expires_at_ms = ts + LEASE_DURATION_MS
@@ -134,11 +139,14 @@ class OutboxDispatcher:
                 payload = json.loads(event.payload_json)
             except ValueError:
                 payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
 
             return ClaimResult(
                 ClaimStatus.CLAIMED,
                 ClaimedTask(
                     task_id=task.id,
+                    lease_expires_at_ms=task.lease_expires_at_ms,
                     event_id=event.id,
                     target_id=target.id,
                     channel=task.channel,
@@ -147,11 +155,11 @@ class OutboxDispatcher:
                     trader_id=event.trader_id,
                     trader_name=event.trader_name,
                     title=event.title,
-                    summary=event.summary,
+                    summary=format_event_numbers(event.summary),
                     primary_topic=event.primary_topic,
                     has_risk=event.has_risk,
                     risk_reason=event.risk_reason,
-                    payload=payload if isinstance(payload, dict) else {},
+                    payload=payload,
                 ),
             )
 
@@ -172,7 +180,7 @@ class OutboxDispatcher:
 
         adapter = self._adapters.get(claimed.channel)
         if adapter is None:
-            self._finish_failure(claimed.task_id, claimed.target_id, f"未知渠道 {claimed.channel}", permanent=True)
+            self._finish_failure(claimed, f"未知渠道 {claimed.channel}", permanent=True)
             return True
 
         # Execute network send strictly OUTSIDE the database transaction
@@ -191,40 +199,45 @@ class OutboxDispatcher:
                 payload=claimed.payload,
                 base_url=_public_base_url(self._settings),
             )
-            self._finish_success(claimed.task_id, claimed.target_id, result.receipt)
+            self._finish_success(claimed, result.receipt)
         except PermanentDeliveryError as exc:
             self._finish_failure(
-                claimed.task_id,
-                claimed.target_id,
+                claimed,
                 str(exc),
                 permanent=True,
                 disable_target=exc.disable_target,
             )
         except TransientDeliveryError as exc:
-            self._finish_failure(claimed.task_id, claimed.target_id, str(exc), permanent=False)
+            self._finish_failure(claimed, str(exc), permanent=False)
         except Exception as exc:
-            self._finish_failure(claimed.task_id, claimed.target_id, f"发送异常 ({type(exc).__name__})", permanent=False)
+            self._finish_failure(claimed, f"发送异常 ({type(exc).__name__})", permanent=False)
         return True
 
-    def _finish_success(self, task_id: int, target_id: str, receipt: str) -> None:
+    def _finish_success(self, claimed: ClaimedTask, receipt: str) -> None:
         ts = now_ms()
         with self._sf() as session, immediate_transaction(session):
-            task = session.get(OutboxTask, task_id)
-            if task is not None:
+            task = session.get(OutboxTask, claimed.task_id)
+            if task is None or task.status != "leased" or task.lease_expires_at_ms != claimed.lease_expires_at_ms:
+                return
+            current_seq = session.scalar(select(FeedEvent.seq).where(FeedEvent.id == task.event_id))
+            if current_seq is not None and current_seq != task.claimed_seq:
+                task.status = "pending"
+                task.attempts = 0
+                task.next_attempt_at_ms = ts
+            else:
                 task.status = "sent"
-                task.receipt = receipt[:480]
-                task.last_error = None
-                task.lease_expires_at_ms = None
-                task.sent_at_ms = ts
-            target = session.get(NotificationTarget, target_id)
+            task.receipt = receipt[:480]
+            task.last_error = None
+            task.lease_expires_at_ms = None
+            task.sent_at_ms = ts
+            target = session.get(NotificationTarget, claimed.target_id)
             if target is not None:
                 target.last_sent_at_ms = ts
                 target.last_error = None
 
     def _finish_failure(
         self,
-        task_id: int,
-        target_id: str,
+        claimed: ClaimedTask,
         error: str,
         *,
         permanent: bool,
@@ -233,17 +246,18 @@ class OutboxDispatcher:
         ts = now_ms()
         safe_error = sanitize_log_text(error)[:480]
         with self._sf() as session, immediate_transaction(session):
-            task = session.get(OutboxTask, task_id)
-            if task is not None:
-                task.last_error = safe_error
-                task.lease_expires_at_ms = None
-                if permanent or task.attempts >= task.max_attempts:
-                    task.status = "failed"
-                else:
-                    delay_s = BACKOFF_BASE_SECONDS * (2 ** max(0, task.attempts - 1))
-                    task.status = "pending"
-                    task.next_attempt_at_ms = ts + min(delay_s, 1800) * 1000
-            target = session.get(NotificationTarget, target_id)
+            task = session.get(OutboxTask, claimed.task_id)
+            if task is None or task.status != "leased" or task.lease_expires_at_ms != claimed.lease_expires_at_ms:
+                return
+            task.last_error = safe_error
+            task.lease_expires_at_ms = None
+            if permanent or task.attempts >= task.max_attempts:
+                task.status = "failed"
+            else:
+                delay_s = BACKOFF_BASE_SECONDS * (2 ** max(0, task.attempts - 1))
+                task.status = "pending"
+                task.next_attempt_at_ms = ts + min(delay_s, 1800) * 1000
+            target = session.get(NotificationTarget, claimed.target_id)
             if target is not None:
                 target.last_error = safe_error
                 if disable_target:

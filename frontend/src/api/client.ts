@@ -8,6 +8,9 @@ import type {
   EventLanding,
   FeedPage,
   LoginResponse,
+  LedgerPage,
+  Round,
+  Snapshots,
   NotificationTarget,
   OrdersPage,
   OverrideState,
@@ -112,12 +115,18 @@ export const api = {
     if (tz) sp.set('tz', tz);
     return request<EquityCashflow>(`/api/traders/${encodeURIComponent(id)}/equity-cashflow?${sp.toString()}`);
   },
-  getClosedPositions: (id: string, limit = 100) =>
-    request<ClosedPosition[]>(`/api/traders/${encodeURIComponent(id)}/closed-positions?limit=${limit}`),
-  getOrders: (id: string, params: { symbol?: string; side?: string; page?: number; page_size?: number } = {}) => {
+  getClosedPositions: (id: string, size: number, page: number, cycle?: string) =>
+    request<{ items: ClosedPosition[]; total: number }>(`/api/traders/${encodeURIComponent(id)}/closed-positions?page_size=${size}&page=${page}${cycle ? `&cycle=${cycle}` : ''}`),
+  getRounds: (id: string) => request<Round[]>(`/api/traders/${encodeURIComponent(id)}/rounds`),
+  getLedger: (id: string, params: Record<string, string>) =>
+    request<LedgerPage>(`/api/traders/${encodeURIComponent(id)}/ledger?${new URLSearchParams(params)}`),
+  getSnapshots: (id: string, cycle: number, page: number) =>
+    request<Snapshots>(`/api/traders/${encodeURIComponent(id)}/snapshots?cycle=${cycle}&page=${page}`),
+  getOrders: (id: string, params: { symbol?: string; side?: string; page?: number; page_size?: number; unmatched?: boolean } = {}) => {
     const sp = new URLSearchParams();
     if (params.symbol) sp.set('symbol', params.symbol);
     if (params.side) sp.set('side', params.side);
+    if (params.unmatched) sp.set('unmatched', 'true');
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));
     return request<OrdersPage>(`/api/traders/${encodeURIComponent(id)}/orders?${sp.toString()}`);

@@ -26,7 +26,6 @@ class Settings(BaseSettings):
 
     site_address: str = ":80"
     seed_demo: bool = False
-    merge_window_seconds: int = 15
     enable_market_ws: bool = True
     log_level: str = "INFO"
     tz: str = "Asia/Shanghai"

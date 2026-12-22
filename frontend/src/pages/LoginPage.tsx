@@ -55,7 +55,7 @@ export function LoginPage() {
           <div className="grid grid-cols-3 gap-3 pt-2">
             {[
               { k: '3', v: '精简订阅开关' },
-              { k: '15s', v: '加减仓合并窗' },
+              { k: '即时', v: '首笔操作推送' },
               { k: '30d', v: '会话持久周期' },
             ].map((item) => (
               <div key={item.v} className="rounded-[10px] bg-[#252320] border border-[#302D29] p-3">

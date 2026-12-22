@@ -14,7 +14,33 @@ export interface LoginResponse extends AuthUser {
   token_type: string;
 }
 
-export interface ActivePosition {
+export interface Lifecycle {
+  lifecycle_id: string;
+  status: 'OPEN' | 'CLOSED' | 'CONFIRMED' | 'DISCREPANCY';
+  round_start: string | null;
+  first_qty: string | null;
+  first_price: string | null;
+  first_notional: string | null;
+  extreme_source: string | null;
+  max_open_interest: string;
+  peak_notional: string;
+  add_count: number;
+  reduce_count: number;
+  adverse_count: number;
+  last_trade: string | null;
+  fill_pnl: string | null;
+  report_pnl: string | null;
+  difference: string | null;
+  lifetime_pnl: string | null;
+  max_underwater_ms: number;
+  max_leverage: string | null;
+  closest_pct: string | null;
+  closest_at: string | null;
+  giveback: string | null;
+  rebound: string | null;
+}
+
+export interface ActivePosition extends Lifecycle {
   symbol: string;
   position_side: 'LONG' | 'SHORT';
   lifecycle_id: string;
@@ -45,7 +71,38 @@ export interface ActivePosition {
   mae_at: string;
 }
 
-export interface TraderSummary {
+export interface Portfolio {
+  estimated_balance: string;
+  wallet_balance: string;
+  round_initial: string | null;
+  round_deposits: string;
+  round_withdrawals: string;
+  round_principal: string | null;
+  principal_estimated: boolean;
+  round_realized_pnl: string | null;
+  round_pnl: string | null;
+  round_pnl_pct: string | null;
+  floating_pnl: string;
+  floating_pnl_pct: string | null;
+  total_notional: string;
+  net_exposure: string;
+  one_pct_down_pnl: string;
+  deposit_count: number;
+  deposit_multiple: string | null;
+  net_transfer: string;
+  nominal_leverage: string | null;
+}
+
+export interface PositionSnapshot extends Portfolio {
+  positions: ActivePosition[];
+  margin_ratio_pct: string | null;
+  liquidation_buffer: string | null;
+  liquidation_down_pct: string | null;
+  liquidation_up_pct: string | null;
+  portfolio_liquidation_reason: string | null;
+}
+
+export interface TraderSummary extends Portfolio {
   id: string;
   exchange: string;
   portfolio_id: string;
@@ -58,7 +115,6 @@ export interface TraderSummary {
   profit_sharing_rate: string;
   start_time: string | null;
   margin_balance: string;
-  estimated_balance: string;
   copy_aum: string;
   copier_pnl: string;
   current_copy_count: number;
@@ -69,9 +125,7 @@ export interface TraderSummary {
   roi_30d: string;
   mdd_30d: string;
   win_rate_30d: string;
-  floating_pnl: string;
   active_position_count: number;
-  nominal_leverage: string;
   in_position_deposit_ratio_pct: string;
   sync_status: SyncStatus;
   paused: boolean;
@@ -94,13 +148,12 @@ export interface TraderSummary {
   created_at: string;
 }
 
-export interface TraderDetail extends TraderSummary {
+export interface TraderDetail extends TraderSummary, PositionSnapshot {
   description: string | null;
-  positions: ActivePosition[];
   sampling_note: string;
 }
 
-export interface ClosedPosition {
+export interface ClosedPosition extends Lifecycle {
   lifecycle_id: string;
   symbol: string;
   position_side: 'LONG' | 'SHORT';
@@ -124,6 +177,7 @@ export interface ClosedPosition {
 }
 
 export interface OrderRecord {
+  matched: boolean;
   id: string;
   source_id: string;
   symbol: string;
@@ -138,6 +192,82 @@ export interface OrderRecord {
   realized_pnl: string;
   order_time: string;
   order_update_time: string;
+}
+
+export interface Operation {
+  operation_id: string;
+  lifecycle_id: string;
+  symbol: string;
+  action: 'OPEN' | 'ADD' | 'REDUCE' | 'CLOSE';
+  side: string;
+  label: string;
+  behavior_tag: string | null;
+  started_at: string;
+  ended_at: string;
+  qty_before: string;
+  qty_after: string;
+  executed_qty: string;
+  quantity_pct: string | null;
+  before_entry_notional_pct: string | null;
+  entry_notional_pct: string | null;
+  change_notional_pct: string | null;
+  entry_before: string | null;
+  entry_after: string | null;
+  avg_price: string;
+  quote_value: string;
+  realized_pnl: string | null;
+  merge_count: number;
+  source: 'orders' | 'snapshot';
+  event_id: string | null;
+}
+
+export type LedgerEntry = (
+  | { kind: 'trade'; trade: Operation; fills: (OrderRecord & { allocated_qty: string; allocated_pnl: string | null })[] }
+  | { kind: 'cash'; cash: TransferRecord }
+) & { metrics: Partial<PositionSnapshot> & { before_leverage?: string; before_down_pct?: string; before_up_pct?: string } | null };
+
+export interface LedgerPage {
+  items: LedgerEntry[];
+  total: number;
+  symbols: string[];
+  window_seconds: number;
+  unmatched: number;
+  quantities: [number, string][];
+}
+
+export interface Round {
+  start_ms: number;
+  start: string;
+  end: string | null;
+  positions: number;
+  round_initial: string | null;
+  round_principal: string | null;
+  round_deposits: string;
+  round_withdrawals: string;
+  deposit_count: number;
+  principal_estimated: boolean;
+  pnl: string | null;
+  pnl_pct: string | null;
+}
+
+export interface Snapshots {
+  total: number;
+  items: {
+    time: string;
+    collected_at: string;
+    balance_at: string | null;
+    reason: string;
+    estimated: boolean;
+    data: Partial<Omit<PositionSnapshot, 'positions'>> & {
+      account_equity?: string;
+      label?: string;
+      symbol?: string;
+      qty_before?: string;
+      qty_after?: string;
+      positions?: { lifecycle_id: string; symbol: string; side: string; quantity: string; entry: string; mark: string; floating: string }[];
+    };
+  }[];
+  impact: Record<'first' | 'latest' | 'increase' | 'decrease' | 'cash' | 'market_and_other', string> | null;
 }
 
 export interface OrdersPage {
@@ -158,8 +288,8 @@ export interface TransferRecord {
   amount: string;
   from_account: string | null;
   to_account: string | null;
-  equity_before: string | null;
-  equity_ratio_pct: string | null;
+  principal_before: string | null;
+  principal_ratio_pct: string | null;
   floating_pnl_at_time: string | null;
   in_position_flag: boolean;
   context_tags: string[];

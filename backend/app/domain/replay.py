@@ -30,13 +30,29 @@ def _apply_fill(net: Decimal, avg: Decimal, change: Decimal, price: Decimal) -> 
     return after, avg
 
 
-def replay_live_deltas(
+def split_reversal(delta: PositionDelta) -> list[PositionDelta]:
+    if delta.action != EventAction.REVERSE:
+        return [delta]
+    assert delta.prev_side and delta.previous_state
+    closed = replace(
+        delta, action=EventAction.CLOSE, side=delta.prev_side, qty_after=ZERO,
+        entry_price_after=None, behavior_tag="反手平仓",
+        unrealized_pnl=delta.fill_pnl if delta.fill_pnl is not None else delta.previous_state.unrealized_pnl,
+    )
+    opened = replace(
+        delta, action=EventAction.OPEN, qty_before=ZERO, prev_side=None, entry_price_before=None,
+        behavior_tag="反手开仓", previous_state=None, fill_pnl=ZERO if delta.order_id is not None else None,
+    )
+    return [closed, opened]
+
+
+def replay_deltas(
     previous: dict[tuple[str, str], ExistingPositionState],
-    current: dict[tuple[str, str], NormalizedPosition],
+    current: dict[tuple[str, str], NormalizedPosition] | None,
     fills: list[dict[str, Any]],
     untrusted: set[str],
 ) -> list[tuple[int, PositionDelta]]:
-    """Keep intrapoll round trips only when the final quantities match the full replay."""
+    """Use the same fill transitions for history and for a live, snapshot-checked batch."""
     positions: dict[tuple[str, str], ExistingPositionState | NormalizedPosition] = dict(previous)
     changes: list[tuple[int, PositionDelta]] = []
     for order in sorted(fills, key=_order_sort_key):
@@ -64,7 +80,7 @@ def replay_live_deltas(
         if after != ZERO and not one_way and side != mode:
             untrusted.add(symbol)
             continue
-        reference = current.get((symbol, side)) or old
+        reference = (current or {}).get((symbol, side)) or old
         item = PositionSnapshotItem(
             symbol, side, abs(after), entry, price,
             leverage=reference.leverage if reference else Decimal("1"),
@@ -74,70 +90,18 @@ def replay_live_deltas(
         (delta,) = diff_positions(before, updated, one_way_symbols={symbol} if one_way else set())
         if delta.action == EventAction.CLOSE:
             delta = replace(delta, price=price, unrealized_pnl=to_decimal(order["realized_pnl"]))
-        changes.append((order["order_update_time_ms"], delta))
+        delta = replace(delta, order_id=order["id"], fill_pnl=to_decimal(order["realized_pnl"]))
+        changes.extend((order["order_update_time_ms"], part) for part in split_reversal(delta))
         for key in before:
             del positions[key]
         positions.update(updated)
 
+    if current is None:
+        return changes
     for key in positions.keys() | current.keys():
         if key not in positions or key not in current or positions[key].quantity != current[key].quantity:
             untrusted.add(key[0])
     return [(ts, delta) for ts, delta in changes if delta.symbol not in untrusted]
-
-
-def replay_position_at_time(
-    sym_orders: list[dict[str, Any]],
-    *,
-    start_ms: int,
-    target_ms: int,
-    side: str,
-    is_hedge: bool = False,
-) -> tuple[Decimal, Decimal] | None:
-    """Replay sorted orders from a clean zero-position `start_ms` up to `target_ms`.
-
-    Returns `(qty, moving_avg_entry)` for the matching `side`, or `None` if no matching fills.
-    """
-    ordered = sorted(sym_orders, key=_order_sort_key)
-    want_side = side.upper()
-    if is_hedge:
-        net = ZERO
-        avg = ZERO
-        seen = False
-        for o in ordered:
-            if str(o.get("position_side") or "").upper() != want_side:
-                continue
-            ut = int(o.get("order_update_time_ms") or 0)
-            if ut < start_ms or ut > target_ms:
-                continue
-            q = to_decimal(o.get("executed_qty"))
-            p = to_decimal(o.get("avg_price"))
-            if q <= ZERO:
-                continue
-            seen = True
-            o_side = str(o.get("side") or "BUY").upper()
-            is_inc = (want_side == "LONG" and o_side == "BUY") or (want_side == "SHORT" and o_side == "SELL")
-            net, avg = _apply_fill(net, avg, q if is_inc else -min(q, net), p)
-        return (net, avg) if seen else None
-
-    net_signed = ZERO
-    avg = ZERO
-    seen = False
-    for o in ordered:
-        ut = int(o.get("order_update_time_ms") or 0)
-        if ut < start_ms or ut > target_ms:
-            continue
-        q = to_decimal(o.get("executed_qty"))
-        p = to_decimal(o.get("avg_price"))
-        if q <= ZERO:
-            continue
-        seen = True
-        delta = q if str(o.get("side") or "BUY").upper() == "BUY" else -q
-        net_signed, avg = _apply_fill(net_signed, avg, delta, p)
-    if not seen:
-        return None
-    if want_side == "LONG":
-        return (max(ZERO, net_signed), avg)
-    return (max(ZERO, -net_signed), avg)
 
 
 def reconstruct_hidden_positions(
