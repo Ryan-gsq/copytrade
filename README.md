@@ -10,6 +10,11 @@
 ### 实时持仓、资金周期与全仓预估强平
 ![交易员实时持仓与全仓强平估算](docs/screenshots/trader-positions.png)
 
+### 操作与资金：本轮权益曲线与持仓头寸聚合
+![本轮账户权益与钱包余额曲线](docs/screenshots/trader-operations-funds.png)
+
+![持仓头寸权益变化与操作历史联动](docs/screenshots/trader-position-detail.png)
+
 ### 累计 PnL vs 日末真实余额与每日出入金
 ![累计 PnL 与每日出入金曲线](docs/screenshots/trader-equity.png)
 
