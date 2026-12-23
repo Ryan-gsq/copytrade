@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import Connection, engine_from_config, pool
 
+from alembic import context
 from app import models  # noqa: F401
 from app.config import get_settings
 from app.storage.base import Base

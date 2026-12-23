@@ -246,6 +246,8 @@ class ActivePositionOut(LifecycleOut):
     entry_notional_pct: str | None
     account_pnl_pct: str | None
     liquidation_price: str | None
+    liquidation_price_low: str | None = None
+    liquidation_price_high: str | None = None
     liquidation_distance_pct: str | None
     liquidation_reason: str | None
     is_estimated: bool
@@ -337,6 +339,13 @@ class TransfersPageOut(BaseModel):
 class PortfolioOut(BaseModel):
     estimated_balance: str
     wallet_balance: str
+    wallet_lower: str | None = None
+    wallet_upper: str | None = None
+    equity_status: Literal["verified", "provisional", "suspect", "unavailable"] = "provisional"
+    equity_suspect: bool = False
+    equity_discrepancy: str | None = None
+    equity_checked_at: str | None = None
+    margin_balance_changed_at: str | None = None
     round_initial: str | None
     round_deposits: str
     round_withdrawals: str
@@ -360,7 +369,11 @@ class PortfolioRiskOut(BaseModel):
     margin_ratio_pct: str | None
     liquidation_buffer: str | None
     liquidation_down_pct: str | None
+    liquidation_down_pct_low: str | None = None
+    liquidation_down_pct_high: str | None = None
     liquidation_up_pct: str | None
+    liquidation_up_pct_low: str | None = None
+    liquidation_up_pct_high: str | None = None
     portfolio_liquidation_reason: str | None
 
 
@@ -390,6 +403,9 @@ class TraderSummaryOut(PortfolioOut):
     muted: bool
     priority: str
     poll_interval_seconds: int
+    transfer_interval_seconds: int = 30
+    history_interval_seconds: int = 60
+    equity_interval_seconds: int = 300
     primary_proxy_id: str
     fallback_proxy_ids: list[str]
     active_proxy_name: str
@@ -416,6 +432,9 @@ class FollowTraderRequest(BaseModel):
     portfolio_id: str = Field(min_length=1, max_length=256)
     priority: Literal["S", "A"] = "A"
     poll_interval_seconds: int = Field(default=15, ge=5, le=300)
+    transfer_interval_seconds: int = Field(default=30, ge=10, le=300)
+    history_interval_seconds: int = Field(default=60, ge=30, le=600)
+    equity_interval_seconds: int = Field(default=300, ge=60, le=3600)
     primary_proxy_id: str = "DIRECT"
     fallback_proxy_ids: list[str] = Field(default_factory=list)
 
@@ -423,6 +442,9 @@ class FollowTraderRequest(BaseModel):
 class TraderConfigUpdate(BaseModel):
     priority: Literal["S", "A"] | None = None
     poll_interval_seconds: int | None = Field(default=None, ge=5, le=300)
+    transfer_interval_seconds: int | None = Field(default=None, ge=10, le=300)
+    history_interval_seconds: int | None = Field(default=None, ge=30, le=600)
+    equity_interval_seconds: int | None = Field(default=None, ge=60, le=3600)
     primary_proxy_id: str | None = None
     fallback_proxy_ids: list[str] | None = None
     paused: bool | None = None

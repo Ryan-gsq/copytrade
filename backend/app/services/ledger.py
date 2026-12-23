@@ -10,7 +10,12 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..db import now_ms
-from ..domain.engine import PositionDelta, classify_add_behavior, compute_mfe_capture_ratio
+from ..domain.engine import (
+    PositionDelta,
+    advance_underwater_state,
+    classify_add_behavior,
+    compute_mfe_capture_ratio,
+)
 from ..domain.position_risk import changed_notional
 from ..domain.replay import replay_deltas
 from ..domain.types import ZERO, EventAction, d_str, ms_to_iso, to_decimal
@@ -27,6 +32,7 @@ from ..models import (
 )
 from ..storage.dialect import insert_or_ignore
 from ..storage.progress import is_stream_complete
+from .equity import record_wallet_settlement_for_report
 from .position_risk import refresh_transfer_principals
 
 WINDOW_SECONDS = 300
@@ -109,7 +115,7 @@ def prune_old_poll_snapshots(session: Session, trader_id: str, *, before_ms: int
     res = session.execute(
         delete(AccountSnapshot).where(
             AccountSnapshot.trader_id == trader_id,
-            AccountSnapshot.reason.in_(("poll", "balance")),
+            AccountSnapshot.reason.in_(("poll", "balance", "calibration")),
             AccountSnapshot.as_of_ms < cutoff,
             or_(
                 AccountSnapshot.round_start_ms.is_(None),
@@ -120,14 +126,28 @@ def prune_old_poll_snapshots(session: Session, trader_id: str, *, before_ms: int
     return int(getattr(res, "rowcount", 0) or 0)
 
 
-def record_extremes(p: Position, at: int, pnl: Decimal, notional: Decimal, leverage: Decimal | None, distance: Decimal | None) -> bool:
+def record_extremes(
+    p: Position,
+    at: int,
+    pnl: Decimal,
+    notional: Decimal,
+    leverage: Decimal | None,
+    distance: Decimal | None,
+    *,
+    entry_notional: Decimal = ZERO,
+    initial: bool = False,
+) -> bool:
     changed = False
-    if pnl < ZERO and p.underwater_since_ms is None:
-        p.underwater_since_ms = at
-    if p.underwater_since_ms is not None:
-        p.max_underwater_ms = max(p.max_underwater_ms or 0, at - p.underwater_since_ms)
-        if pnl >= ZERO:
-            p.underwater_since_ms = None
+    p.underwater_since_ms, p.profitable_since_ms, p.max_underwater_ms, _ = advance_underwater_state(
+        underwater_since_ms=p.underwater_since_ms,
+        profitable_since_ms=p.profitable_since_ms,
+        max_underwater_ms=p.max_underwater_ms or 0,
+        at_ms=at,
+        pnl=pnl,
+        entry_notional=entry_notional,
+        opened_at_ms=p.opened_at_ms,
+        initial=initial,
+    )
     if notional.quantize(Decimal("0.01")) > to_decimal(p.peak_notional):
         p.peak_notional = d_str(notional, 2) or "0"
         changed = True
@@ -143,8 +163,10 @@ def record_extremes(p: Position, at: int, pnl: Decimal, notional: Decimal, lever
 
 def close_position(p: Position, at: int) -> None:
     if p.underwater_since_ms is not None:
-        p.max_underwater_ms = max(p.max_underwater_ms or 0, at - p.underwater_since_ms)
+        end_ms = p.profitable_since_ms if p.profitable_since_ms is not None else at
+        p.max_underwater_ms = max(p.max_underwater_ms or 0, max(0, end_ms - p.underwater_since_ms))
         p.underwater_since_ms = None
+    p.profitable_since_ms = None
     p.closed_at_ms = p.updated_at_ms = at
     p.quantity = p.notional_value = p.unrealized_pnl = p.unrealized_pnl_pct = "0"
     if not p.report_id:
@@ -276,7 +298,9 @@ def pending_close(session: Session, position: Position) -> dict[str, Any] | None
     return report if int(report.get("closed") or 0) >= position.opened_at_ms else None
 
 
-def reconcile_report(session: Session, trader_id: str, data: dict[str, Any]) -> tuple[Position | None, bool]:
+def reconcile_report(
+    session: Session, trader_id: str, data: dict[str, Any], *, closed_through_ms: int | None = None,
+) -> tuple[Position | None, bool]:
     """Match by exchange ID or a unique, overlapping lifecycle. Preserve the local identity."""
     exchange_id = data.get("positionId") or data.get("id")
     opened = int(data.get("opened") or 0)
@@ -293,6 +317,11 @@ def reconcile_report(session: Session, trader_id: str, data: dict[str, Any]) -> 
         session.merge(PositionReport(trader_id=trader_id, source_id=ref, observed_at_ms=now_ms(), payload_json=raw))
         session.flush()
     if str(data.get("status")).lower() != "all closed" or closed < opened or data.get("closingPnl") is None:
+        if str(data.get("status")).lower() == "partially closed":
+            # Track net settlement adjustments without binding Position.report_id (reserved for All Closed).
+            record_wallet_settlement_for_report(session, trader_id, data)
+        return None, changed
+    if closed_through_ms is not None and closed > closed_through_ms:
         return None, changed
     p = session.scalar(select(Position).where(Position.trader_id == trader_id, Position.report_id == ref))
     if p is not None and not changed:
@@ -331,7 +360,31 @@ def reconcile_report(session: Session, trader_id: str, data: dict[str, Any]) -> 
     p.closed_volume = str(data.get("closedVolume") or p.closed_volume or "0")
     p.mfe_capture_ratio = d_str(compute_mfe_capture_ratio(to_decimal(p.realized_pnl), to_decimal(p.mfe_pnl)), 4)
     session.flush()
+    record_wallet_settlement_for_report(session, trader_id, data, position=p)
     return p, True
+
+
+def reconcile_pending_reports(session: Session, trader: Trader) -> list[Position]:
+    """Reconcile ALL unbound All Closed reports with integer closed <= trader.last_position_poll_ms."""
+    payload = PositionReport.payload_json
+    bound = select(Position.report_id).where(
+        Position.trader_id == trader.id, Position.report_id.is_not(None),
+    )
+    closed = func.coalesce(func.json_extract(payload, "$.closed"), func.json_extract(payload, "$.updateTime"))
+    pending = session.scalars(select(payload).where(
+        PositionReport.trader_id == trader.id,
+        PositionReport.source_id.not_in(bound),
+        closed.is_not(None),
+        func.typeof(closed) == "integer",
+        closed <= trader.last_position_poll_ms,
+        func.lower(func.json_extract(payload, "$.status")) == "all closed",
+    )).all()
+    revised = []
+    for raw in pending:
+        position, changed = reconcile_report(session, trader.id, json.loads(raw))
+        if position is not None and changed:
+            revised.append(position)
+    return revised
 
 
 def _recover_closed_trades(
@@ -417,6 +470,8 @@ def rebuild_operations(
     tid = trader.id
     rows = list(session.scalars(select(Position).where(Position.trader_id == tid).order_by(Position.opened_at_ms)))
     order_query = select(OrderRecord).where(OrderRecord.trader_id == tid)
+    if trader.last_position_poll_ms > 0:
+        order_query = order_query.where(OrderRecord.order_update_time_ms <= trader.last_position_poll_ms)
     if symbols is not None:
         order_query = order_query.where(OrderRecord.symbol.in_(symbols))
     orders = list(session.scalars(order_query.order_by(OrderRecord.order_update_time_ms, OrderRecord.id)))

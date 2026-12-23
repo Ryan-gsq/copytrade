@@ -47,9 +47,19 @@ from ..schemas import (
     TransferOut,
 )
 from ..security import mask_secret
+from .equity import TraderEquityState, resolve_trader_equity_state
 from .ledger import position_metrics
 from .policies import get_effective_risk_rules
-from .position_risk import ValuedPosition, capital_for, snapshot_equity, value_portfolio, value_positions
+from .position_risk import (
+    ValuedPosition,
+    capital_for,
+    compute_liquidation_bounds,
+    equity_status_fields,
+    load_schedules,
+    snapshot_equity,
+    value_portfolio,
+    value_positions,
+)
 
 
 def _json_list(raw: str | None) -> list[Any]:
@@ -76,14 +86,47 @@ def portfolio_positions(
     session: Session, trader: Trader, prices: dict[str, str] | None = None,
 ) -> tuple[PortfolioOut, PortfolioRiskOut, list[ActivePositionOut]]:
     portfolio, risk, positions = value_portfolio(session, trader, prices)
+    eq_state = resolve_trader_equity_state(session, trader, has_positions=bool(positions))
+    eq_fields = equity_status_fields(
+        eq_state.status,
+        suspect=eq_state.equity_suspect,
+        discrepancy=eq_state.equity_discrepancy,
+        checked_at_ms=eq_state.equity_checked_at_ms,
+        changed_at_ms=eq_state.margin_balance_changed_at_ms,
+        wallet_low=eq_state.wallet_lower,
+        wallet_high=eq_state.wallet_upper,
+    )
+    symbols = {p.row.symbol for p in positions}
+    exposures = {(p.row.symbol, p.row.position_side): p.exposure for p in positions}
+    priced = all(p.exposure.mark > 0 for p in positions) if positions else True
+    bounds = compute_liquidation_bounds(
+        trader,
+        exposures,
+        load_schedules(session, symbols),
+        priced=priced,
+        wallet_low=eq_state.wallet_lower,
+        wallet_high=eq_state.wallet_upper,
+        wallet_point=eq_state.wallet_balance,
+        floating=portfolio.floating,
+    )
+    pos_bounds = bounds.pop("position_bounds")
+    p_outs = []
+    for p in positions:
+        p_lo, p_hi = pos_bounds.get((p.row.symbol, p.row.position_side), (None, None))
+        p_outs.append(_position_to_out(p, liq_low=p_lo, liq_high=p_hi))
     return (
-        PortfolioOut.model_validate(portfolio.fields()),
-        PortfolioRiskOut.model_validate(risk.fields(portfolio.equity)),
-        [_position_to_out(p) for p in positions],
+        PortfolioOut.model_validate({**portfolio.fields(), **eq_fields}),
+        PortfolioRiskOut.model_validate({**risk.fields(portfolio.equity), **bounds}),
+        p_outs,
     )
 
 
-def _position_to_out(value: ValuedPosition) -> ActivePositionOut:
+def _position_to_out(
+    value: ValuedPosition,
+    *,
+    liq_low: str | None = None,
+    liq_high: str | None = None,
+) -> ActivePositionOut:
     p, pos, pnl = value.row, value.exposure, value.pnl
     return ActivePositionOut(
         symbol=p.symbol,
@@ -98,6 +141,8 @@ def _position_to_out(value: ValuedPosition) -> ActivePositionOut:
         unrealized_pnl_pct=d_str(position_roe_pct(pnl, pos.quantity, pos.mark, to_decimal(p.leverage)), 2) or "0",
         notional_value=d_str(pos.quantity * pos.mark, 2) or "0",
         **value.fields,
+        liquidation_price_low=liq_low,
+        liquidation_price_high=liq_high,
         **position_metrics(p, pnl),
         is_estimated=p.is_estimated,
         behavior_tags=[str(x) for x in _json_list(p.behavior_tags_json)],
@@ -230,11 +275,33 @@ def build_trader_summary(
     transfer_rows: list[TransferSummaryRow],
     latest_ev: FeedEvent | None,
     has_active_risk: bool,
+    equity_state: TraderEquityState | None = None,
 ) -> TraderSummaryOut:
     portfolio, _, _ = value_positions(
         t, positions, {}, snapshot_equity(t), capital_for(t, transfer_rows), {}, priced=False,
     )
     cf = compute_in_position_deposit_stats(transfer_rows)
+    eq_fields = (
+        equity_status_fields(
+            equity_state.status,
+            suspect=equity_state.equity_suspect,
+            discrepancy=equity_state.equity_discrepancy,
+            checked_at_ms=equity_state.equity_checked_at_ms,
+            changed_at_ms=equity_state.margin_balance_changed_at_ms,
+            wallet_low=equity_state.wallet_lower,
+            wallet_high=equity_state.wallet_upper,
+        )
+        if equity_state is not None
+        else equity_status_fields(
+            "suspect" if t.equity_suspect else "provisional",
+            suspect=bool(t.equity_suspect),
+            discrepancy=to_decimal(t.equity_discrepancy) if t.equity_discrepancy is not None else None,
+            checked_at_ms=None,
+            changed_at_ms=t.margin_balance_changed_at_ms,
+            wallet_low=to_decimal(t.wallet_lower) if t.wallet_lower is not None else None,
+            wallet_high=to_decimal(t.wallet_upper) if t.wallet_upper is not None else None,
+        )
+    )
 
     return TraderSummaryOut(
         id=t.id,
@@ -249,7 +316,7 @@ def build_trader_summary(
         profit_sharing_rate=t.profit_sharing_rate,
         start_time=ms_to_iso(t.start_time_ms),
         margin_balance=t.margin_balance,
-        **PortfolioOut.model_validate(portfolio.fields()).model_dump(),
+        **PortfolioOut.model_validate({**portfolio.fields(), **eq_fields}).model_dump(),
         copy_aum=t.copy_aum,
         copier_pnl=t.copier_pnl,
         current_copy_count=t.current_copy_count,
@@ -263,6 +330,9 @@ def build_trader_summary(
         muted=t.muted,
         priority=t.priority,
         poll_interval_seconds=t.poll_interval_seconds,
+        transfer_interval_seconds=t.transfer_interval_seconds,
+        history_interval_seconds=t.history_interval_seconds,
+        equity_interval_seconds=t.equity_interval_seconds,
         primary_proxy_id=t.primary_proxy_id,
         fallback_proxy_ids=[str(x) for x in _json_list(t.fallback_proxy_ids_json)],
         active_proxy_name=t.active_proxy_name,
@@ -333,12 +403,14 @@ def trader_to_summary(session: Session, t: Trader) -> TraderSummaryOut:
         ) > 0
     else:
         active_risk = False
+    eq_state = resolve_trader_equity_state(session, t, has_positions=bool(positions))
     return build_trader_summary(
         t,
         positions=positions,
         transfer_rows=t_rows,
         latest_ev=latest_ev,
         has_active_risk=active_risk,
+        equity_state=eq_state,
     )
 
 

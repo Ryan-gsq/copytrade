@@ -261,6 +261,18 @@ export function WatchlistPage() {
                             <td className="py-3 px-3 text-right">
                               <div className="num text-[13px] font-medium text-[#141413]">
                                 {fmtUsd(t.estimated_balance, { compact: true })}
+                                {t.equity_status === 'suspect' ? (
+                                  <span
+                                    className="ml-1 inline-block rounded-[4px] bg-[#FAEAEA] px-1 py-0.5 text-[9.5px] font-medium text-[#C64545]"
+                                    title={t.equity_discrepancy ? `权益异常 · 差额 ${fmtUsd(t.equity_discrepancy, { signed: true })}` : '权益异常'}
+                                  >
+                                    异常
+                                  </span>
+                                ) : t.equity_status === 'provisional' ? (
+                                  <span className="ml-1 inline-block rounded-[4px] bg-[#FBF1DF] px-1 py-0.5 text-[9.5px] font-medium text-[#9E5E0A]">
+                                    待校准
+                                  </span>
+                                ) : null}
                               </div>
                               <div className="num text-[11px] text-[#8E8B82]">
                                 {t.active_position_count > 0

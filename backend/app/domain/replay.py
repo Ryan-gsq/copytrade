@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Any
 
 from .engine import ExistingPositionState, PositionDelta, diff_positions, normalize_positions
+from .equity import is_isolated
 from .types import ZERO, EventAction, NormalizedPosition, PositionSnapshotItem, to_decimal
 
 # Binance position timestamps can lag their corresponding fills by one millisecond.
@@ -130,6 +131,8 @@ def reconstruct_hidden_positions(
     """
     pc_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     pc_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    closed_key = last_all_closed_by_key or {}
+    # Keep only the latest active Partially Closed report per (symbol, side) not superseded by All Closed.
     for row in position_history:
         if str(row.get("status") or "").lower() != "partially closed":
             continue
@@ -137,7 +140,17 @@ def reconstruct_hidden_positions(
         if not sym:
             continue
         side = "SHORT" if str(row.get("side") or "").strip().upper() == "SHORT" else "LONG"
-        pc_by_key[(sym, side)] = row
+        key = (sym, side)
+        row_ts = int(row.get("updateTime") or row.get("closed") or row.get("opened") or 0)
+        if row_ts and closed_key.get(key, 0) > row_ts:
+            continue
+        prev = pc_by_key.get(key)
+        if prev is not None:
+            prev_ts = int(prev.get("updateTime") or prev.get("closed") or prev.get("opened") or 0)
+            if row_ts < prev_ts:
+                continue
+        pc_by_key[key] = row
+    for (sym, _side), row in pc_by_key.items():
         pc_by_symbol[sym].append(row)
 
     orders_by_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -149,7 +162,6 @@ def reconstruct_hidden_positions(
         sym_orders.sort(key=_order_sort_key)
 
     closed_sym = last_all_closed_by_symbol or {}
-    closed_key = last_all_closed_by_key or {}
     lev_sym = last_leverage_by_symbol or {}
     windows_sym = closed_windows_by_symbol or {}
 
@@ -272,7 +284,7 @@ def reconstruct_hidden_positions(
                         entry_price=entry,
                         mark_price=mp,
                         leverage=lev,
-                        isolated=bool(pc and str(pc.get("isolated", "")).lower() == "isolated"),
+                        isolated=bool(pc and is_isolated(pc.get("isolated"))),
                         unrealized_pnl=upnl,
                         notional_value=net * mp,
                         is_estimated=True,
@@ -404,7 +416,7 @@ def reconstruct_hidden_positions(
                 entry_price=entry,
                 mark_price=mp,
                 leverage=lev,
-                isolated=bool(pc and str(pc.get("isolated", "")).lower() == "isolated"),
+                isolated=bool(pc and is_isolated(pc.get("isolated"))),
                 unrealized_pnl=upnl,
                 notional_value=qty * mp,
                 is_estimated=True,

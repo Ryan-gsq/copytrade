@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from .types import (
+    HUNDRED,
     ZERO,
     EventAction,
     HysteresisRule,
@@ -305,6 +306,63 @@ def compute_mfe_capture_ratio(realized_pnl: Decimal, mfe_pnl: Decimal | None) ->
     if mfe_pnl is None or mfe_pnl <= ZERO:
         return None
     return realized_pnl / mfe_pnl
+
+
+UNDERWATER_RECOVERY_PROFIT_PCT = Decimal("0.5")
+UNDERWATER_RECOVERY_HOLD_MS = 30 * 60_000
+
+
+def is_underwater_recovered(
+    *,
+    pnl: Decimal,
+    entry_notional: Decimal,
+    profitable_since_ms: int | None,
+    at_ms: int,
+) -> bool:
+    """Return True when a position is clearly out of loss (+0.5% vs entry cost or 30m continuous green)."""
+    if pnl < ZERO:
+        return False
+    if entry_notional > ZERO and (pnl * HUNDRED / entry_notional) >= UNDERWATER_RECOVERY_PROFIT_PCT:
+        return True
+    return profitable_since_ms is not None and at_ms - profitable_since_ms >= UNDERWATER_RECOVERY_HOLD_MS
+
+
+def advance_underwater_state(
+    *,
+    underwater_since_ms: int | None,
+    profitable_since_ms: int | None,
+    max_underwater_ms: int,
+    at_ms: int,
+    pnl: Decimal,
+    entry_notional: Decimal,
+    opened_at_ms: int,
+    initial: bool = False,
+) -> tuple[int | None, int | None, int, bool]:
+    """Update continuous underwater tracking with a breakeven recovery buffer.
+
+    Returns ``(underwater_since_ms, profitable_since_ms, max_underwater_ms, recovered)``.
+    """
+    if pnl < ZERO:
+        if underwater_since_ms is None:
+            underwater_since_ms = min(opened_at_ms, at_ms) if (initial and opened_at_ms > 0) else at_ms
+        max_underwater_ms = max(max_underwater_ms, max(0, at_ms - underwater_since_ms))
+        return underwater_since_ms, None, max_underwater_ms, False
+
+    next_profitable = at_ms if profitable_since_ms is None else min(profitable_since_ms, at_ms)
+    recovered = is_underwater_recovered(
+        pnl=pnl,
+        entry_notional=entry_notional,
+        profitable_since_ms=next_profitable,
+        at_ms=at_ms,
+    )
+    if recovered:
+        if underwater_since_ms is not None:
+            end_ms = profitable_since_ms if profitable_since_ms is not None else at_ms
+            max_underwater_ms = max(max_underwater_ms, max(0, end_ms - underwater_since_ms))
+            underwater_since_ms = None
+        return underwater_since_ms, next_profitable, max_underwater_ms, True
+
+    return underwater_since_ms, next_profitable, max_underwater_ms, False
 
 
 def evaluate_hysteresis(rule: HysteresisRule, currently_triggered: bool, value: Decimal) -> HysteresisTransition:

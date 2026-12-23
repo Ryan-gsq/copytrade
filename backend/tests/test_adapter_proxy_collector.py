@@ -306,6 +306,9 @@ async def test_empty_position_snapshot_requires_two_polls_and_bounded_orders(
         async def get_mark_prices(self, symbols: list[str], **_kw: Any) -> dict[str, Decimal]:
             return {sym: Decimal("51000") for sym in symbols}
 
+        async def get_mark_price_klines(self, symbol: str, **_kw: Any) -> list[list[Any]] | None:
+            return []
+
     collector = CollectorService(session_factory, tmp_settings, _EmptyPosStub(), MarkPriceCache())  # type: ignore[arg-type]
 
     # 1st empty poll keeps position and emits NO CLOSE event
@@ -334,7 +337,7 @@ def test_fresh_bootstrap_seeds_open_position_loss_rule_and_triggers(tmp_path: Pa
     eng = create_db_engine(cfg)
     try:
         rep = adopt_and_upgrade(eng)
-        assert rep.current_revision == "0001_initial"
+        assert rep.current_revision == rep.head_revision
 
         sf = create_session_factory(eng)
         with sf() as s:

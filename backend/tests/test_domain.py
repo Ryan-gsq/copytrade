@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from app.domain.engine import (
     ExistingPositionState,
+    advance_underwater_state,
     compute_mfe_capture_ratio,
     diff_positions,
     evaluate_hysteresis,
@@ -98,6 +99,69 @@ def test_hysteresis_leverage_sequence() -> None:
             recoveries.append(raw)
     assert triggers == ["5.1", "5.2"]
     assert recoveries == ["4.0"]
+
+
+def test_underwater_state_buffer_and_reset() -> None:
+    t0 = 1_700_000_000_000
+    minute = 60_000
+    hour = 60 * minute
+    entry_notional = Decimal("10000")
+
+    # Initial underwater discovery anchors to opened_at_ms
+    uw, prof, max_uw, rec = advance_underwater_state(
+        underwater_since_ms=None, profitable_since_ms=None, max_underwater_ms=0,
+        at_ms=t0 + 10 * hour, pnl=Decimal("-50"), entry_notional=entry_notional,
+        opened_at_ms=t0, initial=True,
+    )
+    assert (uw, prof, max_uw, rec) == (t0, None, 10 * hour, False)
+
+    # Brief +0.01% tick above breakeven neither recovers nor resets underwater_since_ms
+    uw, prof, max_uw, rec = advance_underwater_state(
+        underwater_since_ms=uw, profitable_since_ms=prof, max_underwater_ms=max_uw,
+        at_ms=t0 + 50 * hour, pnl=Decimal("1"), entry_notional=entry_notional,
+        opened_at_ms=t0,
+    )
+    assert (uw, prof, max_uw, rec) == (t0, t0 + 50 * hour, 10 * hour, False)
+
+    # Dipping back negative clears profitable_since_ms and continues underwater timer
+    uw, prof, max_uw, rec = advance_underwater_state(
+        underwater_since_ms=uw, profitable_since_ms=prof, max_underwater_ms=max_uw,
+        at_ms=t0 + 50 * hour + 10 * minute, pnl=Decimal("-2"), entry_notional=entry_notional,
+        opened_at_ms=t0,
+    )
+    assert (uw, prof, max_uw, rec) == (t0, None, 50 * hour + 10 * minute, False)
+
+    # Staying +0.1% green for 30 continuous minutes recovers and clears underwater_since_ms
+    t_green = t0 + 51 * hour
+    uw, prof, max_uw, rec = advance_underwater_state(
+        underwater_since_ms=uw, profitable_since_ms=prof, max_underwater_ms=max_uw,
+        at_ms=t_green, pnl=Decimal("10"), entry_notional=entry_notional,
+        opened_at_ms=t0,
+    )
+    assert rec is False and uw == t0 and prof == t_green
+    uw, prof, max_uw, rec = advance_underwater_state(
+        underwater_since_ms=uw, profitable_since_ms=prof, max_underwater_ms=max_uw,
+        at_ms=t_green + 30 * minute, pnl=Decimal("10"), entry_notional=entry_notional,
+        opened_at_ms=t0,
+    )
+    assert (uw, prof, max_uw, rec) == (None, t_green, 51 * hour, True)
+
+    # Going underwater again after recovery restarts from at_ms (0h), not opened_at_ms
+    t_red2 = t_green + hour
+    uw, prof, max_uw, rec = advance_underwater_state(
+        underwater_since_ms=uw, profitable_since_ms=prof, max_underwater_ms=max_uw,
+        at_ms=t_red2, pnl=Decimal("-5"), entry_notional=entry_notional,
+        opened_at_ms=t0,
+    )
+    assert (uw, prof, max_uw, rec) == (t_red2, None, 51 * hour, False)
+
+    # Reaching +0.5% profit vs entry recovers immediately
+    uw, prof, max_uw, rec = advance_underwater_state(
+        underwater_since_ms=uw, profitable_since_ms=prof, max_underwater_ms=max_uw,
+        at_ms=t_red2 + 5 * minute, pnl=Decimal("50"), entry_notional=entry_notional,
+        opened_at_ms=t0,
+    )
+    assert rec is True and uw is None
 
 
 def test_multi_match_transfer_routing_dedup() -> None:

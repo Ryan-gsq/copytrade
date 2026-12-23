@@ -16,6 +16,7 @@ from ..adapters.market_ws import MarkPriceCache
 from ..db import immediate_transaction, now_ms
 from ..domain.analytics import TransferSummaryRow, build_daily_equity_series
 from ..domain.engine import compute_mfe_capture_ratio, evaluate_transfer_context, update_mfe_mae
+from ..domain.equity import freshness_thresholds
 from ..domain.identity import is_demo_trader_id
 from ..domain.types import ZERO, d_str, ms_to_utc_date, to_decimal
 from ..domain.valuation import (
@@ -42,7 +43,7 @@ from ..storage.projections import (
 )
 from .ingest import evaluate_risk_metrics, record_valuation
 from .policies import get_effective_risk_rules
-from .position_risk import MAX_EQUITY_AGE_MS, value_portfolio
+from .position_risk import value_portfolio
 from .proxy import candidate_proxies_for_trader
 
 logger = logging.getLogger(__name__)
@@ -420,12 +421,18 @@ class BackfillService:
         ts = now_ms()
         changed = 0
         with self._sf() as session:
-            ids = session.scalars(select(Trader.id).where(
+            candidates = session.scalars(select(Trader).where(
                 Trader.paused.is_(False), Trader.initial_sync_done.is_(True), Trader.sync_status == "healthy",
-                Trader.last_position_poll_ms >= ts - MAX_EQUITY_AGE_MS,
-                Trader.last_detail_poll_ms >= ts - MAX_EQUITY_AGE_MS,
                 Trader.id.in_(select(Position.trader_id).where(Position.closed_at_ms == 0)),
             )).all()
+            ids = [
+                t.id
+                for t in candidates
+                if (
+                    t.last_position_poll_ms >= ts - freshness_thresholds(t.poll_interval_seconds, t.equity_interval_seconds)[0]
+                    and t.last_detail_poll_ms >= ts - freshness_thresholds(t.poll_interval_seconds, t.equity_interval_seconds)[1]
+                )
+            ]
         for tid in ids:
             if is_demo_trader_id(tid):
                 continue

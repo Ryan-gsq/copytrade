@@ -1,25 +1,33 @@
 from __future__ import annotations
 
+import json
 from collections import defaultdict
+from decimal import Decimal
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from ..domain.types import to_decimal
+from ..db import now_ms
+from ..domain.equity import SettlementRow, parse_strict_decimal, wallet_settlement_adjustment
+from ..domain.types import ZERO, to_decimal
 from ..models import (
     FeedEvent,
+    OrderRecord,
     Position,
     RiskRule,
     RiskState,
+    SyncState,
     Trader,
     TransferRecord,
+    WalletSettlement,
 )
 from ..schemas import TraderSummaryOut, TransfersPageOut
+from ..services.equity import equity_state_from_sync_row
 from ..services.presenter import build_trader_summary, load_transfer_summary_rows, transfer_to_out
 
 
 def list_trader_summaries(session: Session, *, sort: str = "risk") -> list[TraderSummaryOut]:
-    """Load all watchlist trader summaries in a constant 6 SELECT statements (eliminates 1+6N)."""
+    """Load all watchlist trader summaries in constant 7 SELECTs (up to 10 with calibrated wallet bounds)."""
     traders = list(session.scalars(select(Trader)).all())
     if not traders:
         return []
@@ -62,18 +70,93 @@ def list_trader_summaries(session: Session, *, sort: str = "risk") -> list[Trade
     ).all():
         triggered_rules[tid].add(rule_id)
 
+    eq_states: dict[str, SyncState] = {
+        st.trader_id: st
+        for st in session.scalars(
+            select(SyncState).where(
+                SyncState.trader_id.in_(tids),
+                SyncState.stream == "equity",
+                SyncState.lane == "live",
+            )
+        ).all()
+    }
+    ts = now_ms()
+    bounds_map: dict[str, int] = {}
+    for t in traders:
+        st = eq_states.get(t.id)
+        if st is None or not st.cursor_json:
+            continue
+        if parse_strict_decimal(t.wallet_lower) is None or parse_strict_decimal(t.wallet_upper) is None:
+            continue
+        try:
+            loaded = json.loads(st.cursor_json)
+        except ValueError:
+            continue
+        if isinstance(loaded, dict) and isinstance(loaded.get("bounds_at_ms"), int):
+            bounds_map[t.id] = loaded["bounds_at_ms"]
+
+    shifts: dict[str, Decimal] = {}
+    if bounds_map:
+        min_bounds = min(bounds_map.values())
+        b_tids = list(bounds_map.keys())
+        shifts = {tid: ZERO for tid in b_tids}
+        for tid, ut, pnl in session.execute(
+            select(OrderRecord.trader_id, OrderRecord.order_update_time_ms, OrderRecord.realized_pnl).where(
+                OrderRecord.trader_id.in_(b_tids),
+                OrderRecord.order_update_time_ms > min_bounds,
+            )
+        ):
+            if ut > bounds_map[tid]:
+                shifts[tid] += to_decimal(pnl)
+        for tid, occ, direction, amount in session.execute(
+            select(
+                TransferRecord.trader_id,
+                TransferRecord.occurred_at_ms,
+                TransferRecord.direction,
+                TransferRecord.amount,
+            ).where(
+                TransferRecord.trader_id.in_(b_tids),
+                TransferRecord.coin == "USDT",
+                TransferRecord.occurred_at_ms > min_bounds,
+            )
+        ):
+            if occ > bounds_map[tid]:
+                amt = to_decimal(amount)
+                shifts[tid] += amt if direction == "DEPOSIT" else -amt
+        s_by_trader: dict[str, list[SettlementRow]] = defaultdict(list)
+        for r in session.scalars(
+            select(WalletSettlement)
+            .where(WalletSettlement.trader_id.in_(b_tids))
+            .order_by(WalletSettlement.effective_at_ms, WalletSettlement.id)
+        ):
+            s_by_trader[r.trader_id].append(
+                SettlementRow(r.id, r.lifecycle_id, r.effective_at_ms, to_decimal(r.gross_pnl), to_decimal(r.net_pnl))
+            )
+        for tid, rows in s_by_trader.items():
+            shifts[tid] += wallet_settlement_adjustment(rows, bounds_map[tid], None)
+
     summaries: list[TraderSummaryOut] = []
     for t in traders:
         merged = {**global_rules, **override_rules.get(t.id, {})}
         enabled_ids = {r.id for r in merged.values() if r.enabled}
         has_risk = bool(triggered_rules.get(t.id, set()) & enabled_ids)
+        trader_positions = pos_by_trader.get(t.id, [])
+        eq_state = equity_state_from_sync_row(
+            session,
+            t,
+            eq_states.get(t.id),
+            has_positions=bool(trader_positions),
+            at_ms=ts,
+            bounds_shift=shifts.get(t.id) if t.id in bounds_map else None,
+        )
         summaries.append(
             build_trader_summary(
                 t,
-                positions=pos_by_trader.get(t.id, []),
+                positions=trader_positions,
                 transfer_rows=tr_by_trader.get(t.id, []),
                 latest_ev=latest_by_trader.get(t.id),
                 has_active_risk=has_risk,
+                equity_state=eq_state,
             )
         )
 

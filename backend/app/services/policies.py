@@ -69,7 +69,7 @@ DEFAULT_RISK_RULES: list[dict[str, object]] = [
         "id": "rule:underwater_hold_hours",
         "metric": "underwater_hold_hours",
         "name": "浮亏扛单超时",
-        "description": "单笔活跃持仓处于浮亏状态且持仓时长超过阈值触发，翻红或平仓后自动复位。",
+        "description": "单笔活跃持仓连续浮亏时长超过阈值触发；浮盈 ≥0.5%、持续翻红 30 分钟或平仓后复位并重新计时。",
         "unit": "h",
         "comparator": "gte",
         "trigger_value": "48",

@@ -539,14 +539,50 @@ export function TraderDetailPage() {
                 </select>
               </div>
               <div>
-                <label className="block text-[12px] text-[#6C6A64] mb-1">持仓轮询间隔（秒）</label>
+                <label className="block text-[12px] text-[#6C6A64] mb-1">持仓 / 成交轮询间隔</label>
                 <select
                   value={trader.poll_interval_seconds}
                   onChange={(e) => updateTrader.mutate({ poll_interval_seconds: Number(e.target.value) })}
                   className="input-warm w-full num"
                 >
-                  {[5, 10, 15, 30, 60].map((s) => (
+                  {Array.from(new Set([5, 10, 15, 30, 60, trader.poll_interval_seconds])).sort((a, b) => a - b).map((s) => (
                     <option key={s} value={s}>{s} 秒</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[12px] text-[#6C6A64] mb-1">出入金轮询间隔</label>
+                <select
+                  value={trader.transfer_interval_seconds ?? 30}
+                  onChange={(e) => updateTrader.mutate({ transfer_interval_seconds: Number(e.target.value) })}
+                  className="input-warm w-full num"
+                >
+                  {Array.from(new Set([10, 15, 30, 60, trader.transfer_interval_seconds ?? 30])).sort((a, b) => a - b).map((s) => (
+                    <option key={s} value={s}>{s} 秒</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[12px] text-[#6C6A64] mb-1">仓位历史轮询间隔</label>
+                <select
+                  value={trader.history_interval_seconds ?? 60}
+                  onChange={(e) => updateTrader.mutate({ history_interval_seconds: Number(e.target.value) })}
+                  className="input-warm w-full num"
+                >
+                  {Array.from(new Set([30, 60, 120, 300, trader.history_interval_seconds ?? 60])).sort((a, b) => a - b).map((s) => (
+                    <option key={s} value={s}>{s >= 60 ? `${s / 60} 分钟` : `${s} 秒`}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[12px] text-[#6C6A64] mb-1">权益校准间隔</label>
+                <select
+                  value={trader.equity_interval_seconds ?? 300}
+                  onChange={(e) => updateTrader.mutate({ equity_interval_seconds: Number(e.target.value) })}
+                  className="input-warm w-full num"
+                >
+                  {Array.from(new Set([60, 300, 600, 1800, 3600, trader.equity_interval_seconds ?? 300])).sort((a, b) => a - b).map((s) => (
+                    <option key={s} value={s}>{s >= 60 ? `${s / 60} 分钟` : `${s} 秒`}</option>
                   ))}
                 </select>
               </div>
@@ -588,7 +624,7 @@ export function TraderDetailPage() {
                       {r.metric === 'underwater_deposit_pct'
                         ? ' · 按单笔判定'
                         : r.metric === 'underwater_hold_hours'
-                        ? ' · 翻红/平仓复位'
+                        ? ' · 浮盈≥0.5%/30m/平仓复位'
                         : ` · 恢复线 ${fmtDecimal(r.recover_value)}${r.unit}`}
                     </div>
                   </div>

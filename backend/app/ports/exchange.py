@@ -124,6 +124,17 @@ class ExchangeAdapter(Protocol):
         proxy_url: str | None = None,
     ) -> list[list[Any]] | None: ...
 
+    async def get_mark_price_klines(
+        self,
+        symbol: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        interval: str = "1m",
+        limit: int = 30,
+        proxy_url: str | None = None,
+    ) -> list[list[Any]] | None: ...
+
     async def get_all_mark_prices(self, *, proxy_url: str | None = None) -> dict[str, Decimal]: ...
 
     async def get_mark_prices(self, symbols: list[str], *, proxy_url: str | None = None) -> dict[str, Decimal]: ...

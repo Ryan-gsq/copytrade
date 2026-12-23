@@ -674,10 +674,11 @@ async def test_webpush_gone_disables_device(session_factory: sessionmaker[Sessio
 
 
 def test_underwater_hold_hours_and_reset(session_factory: sessionmaker[Session]) -> None:
-    from app.models import RiskHistory, RiskRule
+    from app.models import Position, RiskHistory, RiskRule
 
     tid = _setup_trader_and_targets(session_factory)
     t0 = 1_700_000_000_000
+    minute = 60_000
     hour = 3_600_000
     with session_factory() as s:
         rule = s.get(RiskRule, "rule:underwater_hold_hours")
@@ -709,7 +710,35 @@ def test_underwater_hold_hours_and_reset(session_factory: sessionmaker[Session])
         hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
         assert [h.transition for h in hist] == ["TRIGGERED"]
 
-        # Turns profitable at 31h -> auto resets to RECOVERED
+        # Chopping right around breakeven (+0.02% <-> -0.02%) must NOT flap RECOVERED / TRIGGERED
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("50.01"), unrealized_pnl=Decimal("0.1"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 30 * hour + 2 * minute,
+            emit_events=False,
+        )
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("49.99"), unrealized_pnl=Decimal("-0.1"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 30 * hour + 4 * minute,
+            emit_events=False,
+        )
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("50.02"), unrealized_pnl=Decimal("0.2"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 30 * hour + 6 * minute,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED"]
+
+        # Clears profit buffer (+4% >= +0.5%) at 31h -> auto resets to RECOVERED and clears underwater_since_ms
         ingest_position_snapshot(
             s,
             trader_id=tid,
@@ -720,6 +749,137 @@ def test_underwater_hold_hours_and_reset(session_factory: sessionmaker[Session])
         )
         hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
         assert [h.transition for h in hist] == ["TRIGGERED", "RECOVERED"]
+        pos = s.scalars(select(Position).where(Position.trader_id == tid, Position.closed_at_ms == 0)).one()
+        assert pos.underwater_since_ms is None
+
+        # Dipping back underwater at 32h restarts timer from 0h (does NOT jump back to 32h total hold age)
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("49.5"), unrealized_pnl=Decimal("-5"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 32 * hour,
+            emit_events=False,
+        )
+        # 23h into the new underwater episode (55h since open) -> still under 24h threshold
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("49"), unrealized_pnl=Decimal("-10"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 55 * hour,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED", "RECOVERED"]
+
+        # 24h into the new underwater episode (56h since open) -> triggers cleanly again
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("SOXLUSDT", "LONG", Decimal("10"), Decimal("50"), Decimal("48.5"), unrealized_pnl=Decimal("-15"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 56 * hour,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED", "RECOVERED", "TRIGGERED"]
+        assert hist[-1].observed_value == "24"
+
+        # Closing the triggered position resets immediately with close summary
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[],
+            one_way_symbols=set(),
+            at_ms=t0 + 57 * hour,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED", "RECOVERED", "TRIGGERED", "RECOVERED"]
+        close_ev = s.scalar(select(FeedEvent).where(FeedEvent.id == hist[-1].feed_event_id))
+        assert close_ev is not None and "该仓已平仓" in close_ev.summary
+
+
+def test_underwater_hold_sustained_green_and_green_open(session_factory: sessionmaker[Session]) -> None:
+    from app.models import FeedEvent, RiskHistory, RiskRule
+
+    tid = _setup_trader_and_targets(session_factory)
+    t0 = 1_700_000_000_000
+    minute = 60_000
+    hour = 3_600_000
+    with session_factory() as s:
+        rule = s.get(RiskRule, "rule:underwater_hold_hours")
+        assert rule is not None
+        rule.enabled = True
+        rule.trigger_value = "24"
+        s.commit()
+
+        # Position opened in profit, stays green for 30h, then goes underwater -> must NOT immediately trigger
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("ETHUSDT", "LONG", Decimal("1"), Decimal("2000"), Decimal("2050"), unrealized_pnl=Decimal("50"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + hour,
+            emit_events=False,
+        )
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("ETHUSDT", "LONG", Decimal("1"), Decimal("2000"), Decimal("1990"), unrealized_pnl=Decimal("-10"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 30 * hour,
+            emit_events=False,
+        )
+        assert list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all()) == []
+
+        # After 24h continuously underwater (t0 + 54h) -> triggers
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("ETHUSDT", "LONG", Decimal("1"), Decimal("2000"), Decimal("1980"), unrealized_pnl=Decimal("-20"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t0 + 54 * hour,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED"]
+
+        # Turns slightly green (+0.1%, below +0.5%) for 15m -> NOT recovered yet
+        t_green = t0 + 55 * hour
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("ETHUSDT", "LONG", Decimal("1"), Decimal("2000"), Decimal("2002"), unrealized_pnl=Decimal("2"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t_green,
+            emit_events=False,
+        )
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("ETHUSDT", "LONG", Decimal("1"), Decimal("2000"), Decimal("2002"), unrealized_pnl=Decimal("2"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t_green + 15 * minute,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED"]
+
+        # Holds +0.1% continuously for 30m -> recovers and resets underwater timer
+        ingest_position_snapshot(
+            s,
+            trader_id=tid,
+            items=[PositionSnapshotItem("ETHUSDT", "LONG", Decimal("1"), Decimal("2000"), Decimal("2002"), unrealized_pnl=Decimal("2"), opened_at_ms=t0)],
+            one_way_symbols=set(),
+            at_ms=t_green + 30 * minute,
+            emit_events=False,
+        )
+        hist = list(s.scalars(select(RiskHistory).where(RiskHistory.metric == "underwater_hold_hours")).all())
+        assert [h.transition for h in hist] == ["TRIGGERED", "RECOVERED"]
+        ev = s.scalars(select(FeedEvent).where(FeedEvent.action == "RISK_RECOVERED")).one()
+        assert "已摆脱浮亏" in ev.summary
 
 
 def test_estimated_positions_skip_risk_and_same_side_reopen_resets(session_factory: sessionmaker[Session]) -> None:

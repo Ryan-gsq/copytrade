@@ -7,13 +7,13 @@ import type { ActivePosition, ClosedPosition, LedgerEntry, OrderRecord, Round, T
 import { fmtLeverage, fmtPct, fmtPrice, fmtQty, fmtUsd, fmtUtc8, pnlColor, toNum } from '../../lib/format';
 import { ContextTag, DirectionBadge } from '../Badges';
 import { EChartBox } from '../charts/EChartBox';
+import { OperationsFundsView } from './OperationsFundsView';
 
 const sections = {
   timeline: '操作与资金',
   trades: '买入 / 卖出成交',
   closed: '历史仓位',
   transfers: '转入 / 转出',
-  snapshots: '权益快照',
 };
 type Section = keyof typeof sections;
 const size = 30;
@@ -80,7 +80,7 @@ function CashRow({ cash, metrics }: { cash: TransferRecord; metrics?: LedgerEntr
   );
 }
 
-function RawOrders({ orders }: { orders: (OrderRecord & { allocated_qty?: string; allocated_pnl?: string | null })[] }) {
+export function RawOrders({ orders }: { orders: (OrderRecord & { allocated_qty?: string; allocated_pnl?: string | null })[] }) {
   return (
     <div className="overflow-x-auto">
       <table className="num w-full min-w-[695px] border-collapse text-right text-[12px] [&_td]:px-3 [&_td]:py-2.5 [&_th]:p-3 [&_th]:font-normal">
@@ -249,11 +249,11 @@ function ClosedRows({ traderId, rows }: { traderId: string; rows: ClosedPosition
 }
 
 const reasons: Record<string, string> = {
-  balance: '交易所权益', poll: '定时估值', extreme: '风险极值', OPEN: '开仓', ADD: '加仓',
+  balance: '交易所权益', calibration: '权益校准', poll: '定时估值', extreme: '风险极值', OPEN: '开仓', ADD: '加仓',
   REDUCE: '减仓', CLOSE: '平仓', DEPOSIT: '转入', WITHDRAW: '转出', TRIGGERED: '风险触发', RECOVERED: '风险恢复',
 };
 
-function SnapshotRows({ traderId, cycle }: { traderId: string; cycle: number }) {
+export function SnapshotRows({ traderId, cycle }: { traderId: string; cycle: number }) {
   const [page, setPage] = useState(1);
   const { data, isError } = useQuery({
     queryKey: ['ledger', traderId, 'snapshots', cycle, page],
@@ -330,16 +330,15 @@ export function TradeRecordsSection({ traderId, tzLabel }: { traderId: string; t
     queryKey: ['ledger', traderId, 'rounds'], queryFn: () => api.getRounds(traderId), refetchInterval: refresh,
   });
   const cycle = cycles.find(c => String(c.start_ms) === cycleId) ?? (section === 'closed' ? undefined : cycles[0]);
-  const showCycle = section === 'timeline' || section === 'closed' || section === 'snapshots';
+  const showCycle = section === 'timeline' || section === 'closed';
   const timeline = section === 'timeline';
   const trades = section === 'trades';
-  const params: Record<string, string> = { page: String(page), timeline: String(timeline) };
+  const params: Record<string, string> = { page: String(page), timeline: 'false' };
   if (trades && symbol) params.symbol = symbol;
   if (trades && side) params.side = side;
-  if (timeline && cycle) params.cycle = String(cycle.start_ms);
   const ledger = useQuery({
     queryKey: ['ledger', traderId, params], queryFn: () => api.getLedger(traderId, params),
-    enabled: timeline || (trades && !raw), refetchInterval: refresh,
+    enabled: trades && !raw, refetchInterval: refresh,
   });
   const orders = useQuery({
     queryKey: ['trader-orders', traderId, symbol, side, page, unmatched],
@@ -406,11 +405,11 @@ export function TradeRecordsSection({ traderId, tzLabel }: { traderId: string; t
             <option value="">全部划转</option><option value="DEPOSIT">仅转入</option><option value="WITHDRAW">仅转出</option>
           </select>
         )}
-        <span className={`ml-auto ${small}`}>{section !== 'snapshots' && active.data && `${total} 条 · `}{tzLabel}</span>
+        <span className={`ml-auto ${small}`}>{!timeline && active.data && `${total} 条 · `}{tzLabel}</span>
       </div>
-      {showCycle && cycle && <RoundSummary cycle={cycle} />}
-      {section === 'snapshots' ? (
-        cycle ? <SnapshotRows key={cycle.start_ms} traderId={traderId} cycle={cycle.start_ms} /> : <p className={empty}>暂无资金周期</p>
+      {section === 'closed' && cycle && <RoundSummary cycle={cycle} />}
+      {timeline ? (
+        <OperationsFundsView traderId={traderId} cycle={cycleId ? Number(cycleId) : undefined} tzLabel={tzLabel} />
       ) : active.isError ? <p className={empty}>记录读取失败，<button onClick={() => void active.refetch()} className="underline">重新读取</button></p>
         : active.isLoading ? <p className={empty}>正在读取…</p>
         : !active.data?.items.length ? <p className={empty}>暂无匹配记录</p>
@@ -418,7 +417,7 @@ export function TradeRecordsSection({ traderId, tzLabel }: { traderId: string; t
         : section === 'transfers' ? cash.data?.items.map(t => <CashRow key={t.id} cash={t} />)
         : trades && raw ? <RawOrders orders={orders.data?.items ?? []} />
         : <LedgerRows items={ledger.data?.items ?? []} />}
-      {section !== 'snapshots' && <Pages page={page} total={total} change={setPage} />}
+      {!timeline && <Pages page={page} total={total} change={setPage} />}
     </section>
   );
 }

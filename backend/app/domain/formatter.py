@@ -84,6 +84,11 @@ def risk_summary(action: str, fields: dict[str, Any]) -> str:
         parts.append(f"全仓预估强平 {fields['liquidation_price']}（距 {fields['liquidation_distance_pct']}%）")
     elif fields.get("liquidation_reason"):
         parts.append(f"全仓预估强平 —（{fields['liquidation_reason']}）")
+    eq_status = fields.get("equity_status")
+    if eq_status == "suspect":
+        parts.append("权益异常（待复核）")
+    elif eq_status == "provisional":
+        parts.append("权益待校准")
     return " · ".join(parts)
 
 

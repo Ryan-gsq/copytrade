@@ -1,5 +1,6 @@
 export type Topic = 'position' | 'funds' | 'risk';
 export type SyncStatus = 'syncing' | 'healthy' | 'stale' | 'paused';
+export type EquityStatus = 'verified' | 'provisional' | 'suspect' | 'unavailable';
 export type OverrideState = 'inherit' | 'on' | 'off';
 
 export interface AuthUser {
@@ -56,6 +57,8 @@ export interface ActivePosition extends Lifecycle {
   entry_notional_pct: string | null;
   account_pnl_pct: string | null;
   liquidation_price: string | null;
+  liquidation_price_low?: string | null;
+  liquidation_price_high?: string | null;
   liquidation_distance_pct: string | null;
   liquidation_reason: string | null;
   is_estimated: boolean;
@@ -73,6 +76,13 @@ export interface ActivePosition extends Lifecycle {
 export interface Portfolio {
   estimated_balance: string;
   wallet_balance: string;
+  wallet_lower?: string | null;
+  wallet_upper?: string | null;
+  equity_status?: EquityStatus;
+  equity_suspect?: boolean;
+  equity_discrepancy?: string | null;
+  equity_checked_at?: string | null;
+  margin_balance_changed_at?: string | null;
   round_initial: string | null;
   round_deposits: string;
   round_withdrawals: string;
@@ -97,7 +107,11 @@ export interface PositionSnapshot extends Portfolio {
   margin_ratio_pct: string | null;
   liquidation_buffer: string | null;
   liquidation_down_pct: string | null;
+  liquidation_down_pct_low?: string | null;
+  liquidation_down_pct_high?: string | null;
   liquidation_up_pct: string | null;
+  liquidation_up_pct_low?: string | null;
+  liquidation_up_pct_high?: string | null;
   portfolio_liquidation_reason: string | null;
 }
 
@@ -127,6 +141,9 @@ export interface TraderSummary extends Portfolio {
   muted: boolean;
   priority: 'S' | 'A';
   poll_interval_seconds: number;
+  transfer_interval_seconds?: number;
+  history_interval_seconds?: number;
+  equity_interval_seconds?: number;
   primary_proxy_id: string;
   fallback_proxy_ids: string[];
   active_proxy_name: string;
@@ -243,6 +260,88 @@ export interface Round {
   principal_estimated: boolean;
   pnl: string | null;
   pnl_pct: string | null;
+}
+
+export interface AccountSeriesPoint {
+  time_ms: number;
+  time: string;
+  equity: string | null;
+  wallet: string | null;
+  floating: string | null;
+  reason: string;
+  change: string | null;
+}
+
+export interface PositionSeriesPoint {
+  time_ms: number;
+  time: string;
+  total_pnl: string;
+  realized: string;
+  floating: string;
+  qty: string;
+  mark: string;
+}
+
+export interface OperationWithContext {
+  trade: Operation & {
+    ended_at_ms: number;
+    qty_change_pct: string | null;
+    realized_pnl_pct: string | null;
+    cumulative_realized_pnl: string;
+    position_pnl_at_op: string;
+  };
+  metrics: LedgerEntry['metrics'];
+  fills: (OrderRecord & { allocated_qty: string; allocated_pnl: string | null })[];
+}
+
+export interface PositionLifecycleGroup {
+  lifecycle_id: string;
+  symbol: string;
+  position_side: 'LONG' | 'SHORT';
+  status: 'OPEN' | 'CLOSED' | 'CONFIRMED' | 'DISCREPANCY';
+  is_open: boolean;
+  opened_at_ms: number;
+  opened_at: string;
+  closed_at_ms: number | null;
+  closed_at: string | null;
+  operation_count: number;
+  avg_cost: string;
+  avg_close_price: string | null;
+  quantity: string;
+  realized_pnl: string;
+  floating_pnl: string;
+  total_pnl: string;
+  difference: string | null;
+  sparkline: number[];
+  series: PositionSeriesPoint[];
+  operations: OperationWithContext[];
+}
+
+export interface OperationsFundsData {
+  round: (Omit<Round, 'positions'> & {
+    end_ms: number | null;
+    estimated_balance: string | null;
+    wallet_balance: string | null;
+    equity_status: EquityStatus;
+    equity_discrepancy: string | null;
+    positions_count: number;
+  }) | null;
+  account_series: AccountSeriesPoint[];
+  transfers: Array<{
+    source_id: string;
+    occurred_at_ms: number;
+    occurred_at: string;
+    direction: 'DEPOSIT' | 'WITHDRAW';
+    amount: string;
+    coin: string;
+    feed_event_id: string | null;
+    principal_before: string | null;
+    principal_ratio_pct: string | null;
+    in_position_flag: boolean;
+    floating_pnl_at_time: string | null;
+    context_tags: string[];
+  }>;
+  positions: PositionLifecycleGroup[];
 }
 
 export interface Snapshots {

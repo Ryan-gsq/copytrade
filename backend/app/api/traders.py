@@ -23,7 +23,13 @@ from ..models import (
 )
 from ..ports.exchange import ExchangeAdapter
 from ..queries.analytics import get_trader_analytics, get_trader_equity_cashflow
-from ..queries.ledger import ledger_page, matched_order_ids, round_history, snapshot_history
+from ..queries.ledger import (
+    ledger_page,
+    matched_order_ids,
+    operations_funds_overview,
+    round_history,
+    snapshot_history,
+)
 from ..queries.traders import get_transfers_with_context, list_trader_summaries
 from ..schemas import (
     ActivePositionOut,
@@ -52,6 +58,7 @@ from ..services.presenter import (
     trader_to_summary,
 )
 from ..services.proxy import build_proxy_url
+from ..storage.progress import get_sync_state
 from .deps import get_app_settings, get_binance, get_db, require_admin
 
 router = APIRouter(prefix="/api/traders", tags=["traders"])
@@ -124,6 +131,9 @@ async def follow_trader(
             sync_status="syncing",
             priority=body.priority,
             poll_interval_seconds=body.poll_interval_seconds,
+            transfer_interval_seconds=body.transfer_interval_seconds,
+            history_interval_seconds=body.history_interval_seconds,
+            equity_interval_seconds=body.equity_interval_seconds,
             primary_proxy_id=body.primary_proxy_id,
             fallback_proxy_ids_json=json.dumps(body.fallback_proxy_ids),
             active_proxy_name=primary_node.name if primary_node else "DIRECT",
@@ -167,6 +177,12 @@ def update_trader(
             t.priority = body.priority
         if body.poll_interval_seconds is not None:
             t.poll_interval_seconds = body.poll_interval_seconds
+        if body.transfer_interval_seconds is not None:
+            t.transfer_interval_seconds = body.transfer_interval_seconds
+        if body.history_interval_seconds is not None:
+            t.history_interval_seconds = body.history_interval_seconds
+        if body.equity_interval_seconds is not None:
+            t.equity_interval_seconds = body.equity_interval_seconds
         if body.primary_proxy_id is not None:
             node = session.get(ProxyNode, body.primary_proxy_id)
             if node is None:
@@ -211,6 +227,9 @@ def request_refresh(
         t.force_refresh_requested_at_ms = now_ms()
         if not t.paused:
             t.sync_status = "syncing"
+        perf_state = get_sync_state(session, trader_id, "performance", "backfill")
+        if perf_state is not None:
+            perf_state.next_due_ms = 0
     return {"ok": True}
 
 
@@ -261,6 +280,16 @@ def get_rounds(
     trader_id: str, _admin: AdminSession = Depends(require_admin), session: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
     return round_history(session, _get_trader_or_404(session, trader_id))
+
+
+@router.get("/{trader_id}/operations-funds")
+def get_operations_funds(
+    trader_id: str,
+    cycle: int | None = None,
+    _admin: AdminSession = Depends(require_admin),
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return operations_funds_overview(session, _get_trader_or_404(session, trader_id), cycle=cycle)
 
 
 @router.get("/{trader_id}/snapshots")

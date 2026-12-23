@@ -33,6 +33,39 @@ export function PositionsPanel({
     down == null ? null : `↓ ${fmtPct(down, { decimals: 2 })}`,
     up == null ? null : `↑ ${fmtPct(up, { decimals: 2 })}`,
   ].filter(Boolean).join(' / ');
+  const downRange =
+    portfolio.liquidation_down_pct_low != null &&
+    portfolio.liquidation_down_pct_high != null &&
+    portfolio.liquidation_down_pct_low !== portfolio.liquidation_down_pct_high
+      ? `↓ ${fmtPct(portfolio.liquidation_down_pct_low, { decimals: 2 })} ~ ${fmtPct(portfolio.liquidation_down_pct_high, { decimals: 2 })}`
+      : null;
+  const upRange =
+    portfolio.liquidation_up_pct_low != null &&
+    portfolio.liquidation_up_pct_high != null &&
+    portfolio.liquidation_up_pct_low !== portfolio.liquidation_up_pct_high
+      ? `↑ ${fmtPct(portfolio.liquidation_up_pct_low, { decimals: 2 })} ~ ${fmtPct(portfolio.liquidation_up_pct_high, { decimals: 2 })}`
+      : null;
+  const rangeDetail = [downRange, upRange].filter(Boolean).join(' / ');
+  const eqStatus = portfolio.equity_status ?? 'provisional';
+  const eqBadge =
+    eqStatus === 'verified'
+      ? { label: '已校准', cls: 'bg-[#E4F5EE] border-[#B8E3D3] text-[#1D7455]' }
+      : eqStatus === 'suspect'
+      ? { label: '权益异常', cls: 'bg-[#FAEAEA] border-[#EFC6C6] text-[#C64545]' }
+      : eqStatus === 'unavailable'
+      ? { label: '权益待同步', cls: 'bg-[#EFE9DE] border-[#DDD6CC] text-[#6C6A64]' }
+      : { label: '待校准', cls: 'bg-[#FBF1DF] border-[#EAD0A2] text-[#9E5E0A]' };
+  const eqTip = [
+    portfolio.equity_discrepancy && eqStatus === 'suspect'
+      ? `差额 ${fmtUsd(portfolio.equity_discrepancy, { signed: true })}`
+      : null,
+    portfolio.wallet_lower != null && portfolio.wallet_upper != null && portfolio.wallet_lower !== portfolio.wallet_upper
+      ? `钱包区间 ${fmtUsd(portfolio.wallet_lower)} ~ ${fmtUsd(portfolio.wallet_upper)}`
+      : null,
+    portfolio.equity_checked_at
+      ? `上次校准 ${fmtUtc8(portfolio.equity_checked_at)}`
+      : null,
+  ].filter(Boolean).join(' · ');
   const columns = ['合约 / 数量', '开仓名义 / 占本金', '均价 / 标记价', '预估强平 / 距离', '浮盈亏 / 占本金', '最大浮盈 / 浮亏', '持仓时长'];
   return (
     <section className="surface-card overflow-hidden">
@@ -40,9 +73,18 @@ export function PositionsPanel({
         <h2 className="text-[14px] font-medium">
           当前持仓 <span className="num text-[#6C6A64]">{positions.length}</span>
         </h2>
+        <span
+          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${eqBadge.cls}`}
+          title={eqTip || undefined}
+        >
+          {eqBadge.label}
+          {eqStatus === 'suspect' && portfolio.equity_discrepancy != null
+            ? ` · 差 ${fmtUsd(portfolio.equity_discrepancy, { signed: true })}`
+            : ''}
+        </span>
         {live && (
           <span className="num text-[11px] text-[#1D7455]" title={live.source === 'ws' ? 'Binance WebSocket' : 'Binance REST'}>
-            {live.complete ? '1s 实时' : '部分实时'} · {fmtUtc8(new Date(live.updatedAt).toISOString(), false)}
+            {live.partial ? '部分报价（保留上次完整估值）' : '1s 实时'} · {fmtUtc8(new Date(live.updatedAt).toISOString(), false)}
           </span>
         )}
         <div className="flex flex-wrap gap-x-5 gap-y-1 text-[12px] text-[#6C6A64] lg:ml-auto">
@@ -71,7 +113,7 @@ export function PositionsPanel({
             <Metric label="保证金风险率" value={fmtPct(portfolio.margin_ratio_pct, { decimals: 2 })}
               detail={`强平缓冲 ${fmtUsd(portfolio.liquidation_buffer)}`} />
             <Metric label="组合距预估强平" value={portfolio.portfolio_liquidation_reason || distances || '档位内无交点'}
-              detail="所有合约同幅涨跌" color="text-[#995F12]" />
+              detail={rangeDetail ? `区间 ${rangeDetail}` : '所有合约同幅涨跌'} color="text-[#995F12]" />
           </dl>
           <div className="flex flex-wrap gap-x-5 gap-y-1 px-4 py-2 text-[12px] text-[#6C6A64]">
             <span>本轮已结算 <strong className={`num font-medium ${pnlColor(portfolio.round_realized_pnl)}`}>{fmtUsd(portfolio.round_realized_pnl, { signed: true })}</strong></span>
@@ -131,6 +173,13 @@ export function PositionsPanel({
                     <td>
                       <div className="lg:hidden text-[11px] text-[#6C6A64]">{columns[3]}</div>
                       <div className="font-medium">{fmtPrice(p.liquidation_price)}</div>
+                      {p.liquidation_price_low != null &&
+                        p.liquidation_price_high != null &&
+                        p.liquidation_price_low !== p.liquidation_price_high && (
+                          <div className="text-[10.5px] text-[#8E8B82]">
+                            {fmtPrice(p.liquidation_price_low)} ~ {fmtPrice(p.liquidation_price_high)}
+                          </div>
+                        )}
                       <div className="text-[12px] text-[#995F12]">
                         {p.liquidation_reason ?? `${p.position_side === 'LONG' ? '↓' : '↑'} ${fmtPct(p.liquidation_distance_pct, { decimals: 2 })}`}
                       </div>

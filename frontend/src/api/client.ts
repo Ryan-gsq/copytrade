@@ -9,6 +9,7 @@ import type {
   FeedPage,
   LoginResponse,
   LedgerPage,
+  OperationsFundsData,
   Round,
   Snapshots,
   NotificationTarget,
@@ -94,6 +95,9 @@ export const api = {
     portfolio_id: string;
     priority?: 'S' | 'A';
     poll_interval_seconds?: number;
+    transfer_interval_seconds?: number;
+    history_interval_seconds?: number;
+    equity_interval_seconds?: number;
     primary_proxy_id?: string;
     fallback_proxy_ids?: string[];
   }) => request<TraderSummary>('/api/traders', { method: 'POST', body: JSON.stringify(body) }),
@@ -102,6 +106,9 @@ export const api = {
     body: Partial<{
       priority: 'S' | 'A';
       poll_interval_seconds: number;
+      transfer_interval_seconds: number;
+      history_interval_seconds: number;
+      equity_interval_seconds: number;
       primary_proxy_id: string;
       fallback_proxy_ids: string[];
       paused: boolean;
@@ -118,6 +125,10 @@ export const api = {
   getClosedPositions: (id: string, size: number, page: number, cycle?: string) =>
     request<{ items: ClosedPosition[]; total: number }>(`/api/traders/${encodeURIComponent(id)}/closed-positions?page_size=${size}&page=${page}${cycle ? `&cycle=${cycle}` : ''}`),
   getRounds: (id: string) => request<Round[]>(`/api/traders/${encodeURIComponent(id)}/rounds`),
+  getOperationsFunds: (id: string, cycle?: number) => {
+    const q = cycle !== undefined ? `?cycle=${encodeURIComponent(String(cycle))}` : '';
+    return request<OperationsFundsData>(`/api/traders/${encodeURIComponent(id)}/operations-funds${q}`);
+  },
   getLedger: (id: string, params: Record<string, string>) =>
     request<LedgerPage>(`/api/traders/${encodeURIComponent(id)}/ledger?${new URLSearchParams(params)}`),
   getSnapshots: (id: string, cycle: number, page: number) =>

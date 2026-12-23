@@ -86,6 +86,14 @@ class Trader(Base):
     # Latest cached metrics (Decimal strings)
     margin_balance: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
     estimated_balance: Mapped[str] = mapped_column(String(48), nullable=False, default="0")
+    wallet_anchor: Mapped[str | None] = mapped_column(String(48))
+    wallet_anchor_at_ms: Mapped[int | None] = mapped_column(Integer)
+    wallet_lower: Mapped[str | None] = mapped_column(String(48))
+    wallet_upper: Mapped[str | None] = mapped_column(String(48))
+    wallet_balance: Mapped[str | None] = mapped_column(String(48))
+    margin_balance_changed_at_ms: Mapped[int | None] = mapped_column(Integer)
+    equity_discrepancy: Mapped[str | None] = mapped_column(String(48))
+    equity_suspect: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
     current_round: Mapped[TradingRound | None] = relationship(
         primaryjoin="and_(Trader.id == TradingRound.trader_id, TradingRound.closed_at_ms == 0)",
         lazy="joined", viewonly=True,
@@ -104,6 +112,9 @@ class Trader(Base):
     muted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     priority: Mapped[str] = mapped_column(String(8), nullable=False, default="A")  # S, A
     poll_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=15)
+    transfer_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=30, server_default="30")
+    history_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60, server_default="60")
+    equity_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300, server_default="300")
     primary_proxy_id: Mapped[str] = mapped_column(String(64), ForeignKey("proxy_nodes.id"), nullable=False, default="DIRECT")
     fallback_proxy_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     active_proxy_name: Mapped[str] = mapped_column(String(128), nullable=False, default="DIRECT")
@@ -157,6 +168,26 @@ class PositionReport(Base):
     payload_json: Mapped[str] = mapped_column(Text)
 
 
+class WalletSettlement(Base):
+    __tablename__ = "wallet_settlements"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trader_id: Mapped[str] = mapped_column(String(64), ForeignKey("traders.id", ondelete="CASCADE"), nullable=False)
+    lifecycle_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    report_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    observed_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    effective_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    closed_volume: Mapped[str] = mapped_column(String(48), nullable=False)
+    gross_pnl: Mapped[str] = mapped_column(String(48), nullable=False)
+    net_pnl: Mapped[str] = mapped_column(String(48), nullable=False)
+    revision_key: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("trader_id", "lifecycle_id", "revision_key", name="uq_wallet_settlement_rev"),
+        Index("ix_wallet_settlement_life", "trader_id", "lifecycle_id", "effective_at_ms", "id"),
+    )
+
+
 class Position(Base):
     __tablename__ = "positions"
 
@@ -204,6 +235,7 @@ class Position(Base):
     adverse_count: Mapped[int] = mapped_column(Integer, default=0)
     last_trade_ms: Mapped[int | None] = mapped_column(Integer)
     underwater_since_ms: Mapped[int | None] = mapped_column(Integer)
+    profitable_since_ms: Mapped[int | None] = mapped_column(Integer)
     max_underwater_ms: Mapped[int] = mapped_column(Integer, default=0)
     max_leverage: Mapped[str | None] = mapped_column(String(48))
     closest_pct: Mapped[str | None] = mapped_column(String(48))

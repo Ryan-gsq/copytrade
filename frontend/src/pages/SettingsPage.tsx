@@ -696,7 +696,7 @@ export function SettingsPage() {
 
 const NON_HYSTERESIS_HINT: Record<string, string> = {
   underwater_deposit_pct: '按单笔判定',
-  underwater_hold_hours: '翻红/平仓复位',
+  underwater_hold_hours: '浮盈≥0.5%/30m/平仓复位',
 };
 
 function RuleRow({

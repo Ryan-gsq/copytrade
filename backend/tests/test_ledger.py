@@ -371,15 +371,17 @@ def test_prune_old_poll_snapshots_keeps_open_rounds_and_events(session_factory: 
         s.add_all([
             TradingRound(trader_id=TID, started_at_ms=old_ts, closed_at_ms=old_ts + 500),
             TradingRound(trader_id=TID, started_at_ms=old_ts + 600, closed_at_ms=0),
-            # Closed round: old poll & balance pruned; recent poll, OPEN, extreme kept
+            # Closed round: old poll, balance & calibration pruned; recent poll, OPEN, extreme kept
             AccountSnapshot(trader_id=TID, round_start_ms=old_ts, as_of_ms=old_ts, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="poll", reference="c-old-poll", estimated=True, data_json="{}"),
             AccountSnapshot(trader_id=TID, round_start_ms=old_ts, as_of_ms=old_ts + 1, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="balance", reference="c-old-bal", estimated=False, data_json="{}"),
+            AccountSnapshot(trader_id=TID, round_start_ms=old_ts, as_of_ms=old_ts + 2, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="calibration", reference="c-old-cal", estimated=False, data_json="{}"),
             AccountSnapshot(trader_id=TID, round_start_ms=old_ts, as_of_ms=fresh_ts, collected_at_ms=fresh_ts, balance_at_ms=fresh_ts, reason="poll", reference="c-fresh-poll", estimated=True, data_json="{}"),
             AccountSnapshot(trader_id=TID, round_start_ms=old_ts, as_of_ms=old_ts, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="OPEN", reference="c-old-open", estimated=True, data_json="{}"),
             AccountSnapshot(trader_id=TID, round_start_ms=old_ts, as_of_ms=old_ts, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="extreme", reference="c-old-ext", estimated=True, data_json="{}"),
-            # Open round: old poll & balance kept
+            # Open round: old poll, balance & calibration kept
             AccountSnapshot(trader_id=TID, round_start_ms=old_ts + 600, as_of_ms=old_ts + 600, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="poll", reference="o-old-poll", estimated=True, data_json="{}"),
             AccountSnapshot(trader_id=TID, round_start_ms=old_ts + 600, as_of_ms=old_ts + 601, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="balance", reference="o-old-bal", estimated=False, data_json="{}"),
+            AccountSnapshot(trader_id=TID, round_start_ms=old_ts + 600, as_of_ms=old_ts + 602, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="calibration", reference="o-old-cal", estimated=False, data_json="{}"),
             # Pre-round / flat: old balance pruned; old DEPOSIT kept
             AccountSnapshot(trader_id=TID, round_start_ms=None, as_of_ms=old_ts, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="balance", reference="flat-old-bal", estimated=False, data_json="{}"),
             AccountSnapshot(trader_id=TID, round_start_ms=None, as_of_ms=old_ts, collected_at_ms=old_ts, balance_at_ms=old_ts, reason="DEPOSIT", reference="flat-old-dep", estimated=True, data_json="{}"),
@@ -388,9 +390,9 @@ def test_prune_old_poll_snapshots_keeps_open_rounds_and_events(session_factory: 
 
         deleted = prune_old_poll_snapshots(s, TID, before_ms=cutoff)
         s.commit()
-        assert deleted == 3
+        assert deleted == 4
         kept = set(s.scalars(select(AccountSnapshot.reference)))
-        assert kept == {"c-fresh-poll", "c-old-open", "c-old-ext", "o-old-poll", "o-old-bal", "flat-old-dep"}
+        assert kept == {"c-fresh-poll", "c-old-open", "c-old-ext", "o-old-poll", "o-old-bal", "o-old-cal", "flat-old-dep"}
 
 
 def test_review_fixes_inventory_order_transfer_cash_leverage_and_dnd_merge(
@@ -483,3 +485,199 @@ def test_review_fixes_inventory_order_transfer_cash_leverage_and_dnd_merge(
         )
         assert ev.merge_count == 2
         assert s.scalar(select(func.count(OutboxTask.id)).where(OutboxTask.event_id == ev.id)) == 1
+
+
+def test_operations_funds_overview_aggregation_and_query_budget(
+    authed_client: TestClient, session_factory: sessionmaker[Session],
+) -> None:
+    from sqlalchemy import event
+
+    from app.db import now_ms
+
+    # 1. Empty trader (no rounds)
+    with session_factory() as s:
+        s.add(Trader(id="binance:empty-of", portfolio_id="empty-of", nickname="空账户", margin_balance="5000",
+                     sync_started_at_ms=1000, initial_sync_done=True, created_at_ms=1000))
+        s.commit()
+    empty_res = authed_client.get("/api/traders/binance:empty-of/operations-funds")
+    assert empty_res.status_code == 200
+    assert empty_res.json() == {"round": None, "account_series": [], "transfers": [], "positions": []}
+
+    # 2. Populate one round with: closed BTC lifecycle #1, open BTC lifecycle #2, open ETH lifecycle #3, and a deposit
+    t0 = now_ms() - 600_000
+    with session_factory() as s:
+        trader = trader_in(s)
+        trader.margin_balance = trader.estimated_balance = "10200"
+        trader.wallet_balance = trader.wallet_anchor = "10050"
+        trader.wallet_anchor_at_ms = t0
+        trader.last_detail_poll_ms = t0 + 500_000
+        # BTC lifecycle 1: OPEN 2 @ 100 -> ADD 2 @ 110 -> CLOSE 4 @ 120 (+60)
+        s.add(fill(t0, 2, 100, symbol="BTCUSDT"))
+        s.commit()
+        poll(s, t0 + 100, 2, 100)
+        # Advance past 5m merge window so ADD is its own Operation
+        s.add(fill(t0 + 400_000, 2, 110, symbol="BTCUSDT"))
+        s.commit()
+        poll(s, t0 + 400_100, 4, 110)
+        # Close lifecycle 1
+        s.add(fill(t0 + 500_000, -4, 120, "60", symbol="BTCUSDT"))
+        s.commit()
+        poll(s, t0 + 500_100, 0, 120)
+
+        # Keep BTC lifecycle 2 and ETH lifecycle 3 in the same round by anchoring round directly
+        rnd = s.scalar(select(TradingRound).where(TradingRound.trader_id == TID).order_by(TradingRound.started_at_ms.desc()))
+        assert rnd is not None
+        rnd.opening_balance = "10000"
+        rnd.estimated_at_ms = t0
+        r_start = rnd.started_at_ms
+        # Add open BTC lifecycle 2 + open ETH lifecycle 3 directly in same round with ops
+        s.add_all([
+            fill(t0 + 510_000, 1, 200, symbol="BTCUSDT"),
+            fill(t0 + 520_000, 2, 50, symbol="ETHUSDT"),
+            fill(t0 + 530_000, -1, 60, "10", symbol="ETHUSDT"),
+        ])
+        s.commit()
+        ingest_position_snapshot(
+            s, trader_id=TID, at_ms=t0 + 540_000, one_way_symbols={"BTCUSDT", "ETHUSDT"},
+            items=[
+                PositionSnapshotItem("BTCUSDT", "BOTH", Decimal("1"), Decimal("200"), Decimal("250"), unrealized_pnl=Decimal("50")),
+                PositionSnapshotItem("ETHUSDT", "BOTH", Decimal("1"), Decimal("50"), Decimal("60"), unrealized_pnl=Decimal("10")),
+            ],
+        )
+        # Ensure all 3 positions share r_start for single-round multi-lifecycle testing
+        for p in s.scalars(select(Position).where(Position.trader_id == TID)).all():
+            p.round_start_ms = r_start
+        for extra_r in s.scalars(select(TradingRound).where(TradingRound.trader_id == TID, TradingRound.started_at_ms != r_start)).all():
+            s.delete(extra_r)
+        s.flush()
+        s.scalars(select(TradingRound).where(TradingRound.trader_id == TID, TradingRound.started_at_ms == r_start)).one().closed_at_ms = 0
+        s.add(AccountSnapshot(
+            trader_id=TID, round_start_ms=r_start, as_of_ms=t0 + 450_000, collected_at_ms=t0 + 450_000,
+            balance_at_ms=t0 + 450_000, reason="poll", reference="mid-poll", estimated=True,
+            data_json=json.dumps({"estimated_balance": "10120", "floating_pnl": "20", "positions": []}),
+        ))
+        s.commit()
+        ingest_transfers(s, trader_id=TID, historical=True, facts=[
+            TransferFact("dep-of", t0 + 420_000, "DEPOSIT", "LEAD_DEPOSIT", "USDT", Decimal("500")),
+        ])
+        # Attach transfer snapshot to round
+        dep_snap = s.scalar(select(AccountSnapshot).where(AccountSnapshot.trader_id == TID, AccountSnapshot.reference == "dep-of"))
+        if dep_snap is not None:
+            dep_snap.round_start_ms = r_start
+        else:
+            s.add(AccountSnapshot(
+                trader_id=TID, round_start_ms=r_start, as_of_ms=t0 + 420_000, collected_at_ms=t0 + 420_000,
+                balance_at_ms=t0 + 420_000, reason="DEPOSIT", reference="dep-of", estimated=True,
+                data_json=json.dumps({"estimated_balance": "10500", "wallet_balance": "10500", "floating_pnl": "0"}),
+            ))
+        s.commit()
+        eng = s.get_bind()
+
+    # 3. Verify bounded SQL query count (constant, <= 12 SELECTs)
+    select_count = 0
+
+    def _count_sql(_conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _many: bool) -> None:
+        nonlocal select_count
+        if statement.lstrip().upper().startswith("SELECT"):
+            select_count += 1
+
+    event.listen(eng, "before_cursor_execute", _count_sql)
+    try:
+        res = authed_client.get(f"{BASE}/operations-funds")
+    finally:
+        event.remove(eng, "before_cursor_execute", _count_sql)
+    assert res.status_code == 200
+    assert select_count <= 12, f"Expected <= 12 SELECTs, got {select_count}"
+
+    body = res.json()
+    assert body["round"] is not None
+    assert body["round"]["positions_count"] == 3
+    assert len(body["transfers"]) == 1
+    assert body["transfers"][0]["source_id"] == "dep-of"
+    assert any(pt["reason"] == "DEPOSIT" and pt["change"] == "500" for pt in body["account_series"])
+    # Legacy snapshot without wallet_balance derives wallet = equity - floating
+    mid_pt = next(pt for pt in body["account_series"] if pt["time_ms"] == t0 + 450_000)
+    assert mid_pt["wallet"] == "10100"
+
+    # Open positions sorted first, then closed
+    positions = body["positions"]
+    assert len(positions) == 3
+    assert positions[0]["is_open"] is True and positions[1]["is_open"] is True and positions[2]["is_open"] is False
+    btc_closed = positions[2]
+    assert btc_closed["symbol"] == "BTCUSDT"
+    ops = btc_closed["operations"]
+    assert [o["trade"]["action"] for o in ops] == ["OPEN", "ADD", "CLOSE"]
+    assert ops[0]["trade"]["qty_change_pct"] is None
+    assert ops[1]["trade"]["qty_change_pct"] == "100"
+    assert ops[2]["trade"]["qty_change_pct"] == "-100"
+    assert ops[2]["trade"]["realized_pnl_pct"] is not None
+    assert Decimal(ops[2]["trade"]["realized_pnl_pct"]) > 0
+    assert len(btc_closed["sparkline"]) >= 2
+
+    # 4. Unauthenticated returns 401
+    authed_client.cookies.clear()
+    assert authed_client.get(f"{BASE}/operations-funds").status_code == 401
+
+
+def test_operations_funds_discrepancy_endpoint_and_precalibration_fallback(
+    authed_client: TestClient, session_factory: sessionmaker[Session],
+) -> None:
+    from app.db import now_ms
+
+    t0 = now_ms() - 3_600_000
+    poll_ts = t0 + 120_000
+    with session_factory() as s:
+        tid = "binance:disc-of"
+        s.add(Trader(
+            id=tid, portfolio_id="disc-of", nickname="差额账户",
+            margin_balance="10500", estimated_balance="10500",
+            wallet_balance=None, wallet_anchor=None,
+            last_position_poll_ms=poll_ts, last_detail_poll_ms=poll_ts - 10_000,
+            sync_started_at_ms=t0, initial_sync_done=True, created_at_ms=t0,
+        ))
+        s.add(TradingRound(trader_id=tid, started_at_ms=t0, opening_balance="10000", estimated_at_ms=t0))
+        s.flush()
+        # Closed DISCREPANCY position whose closed_at_ms == close op ended_at_ms
+        close_ms = t0 + 60_000
+        s.add(Position(
+            trader_id=tid, round_start_ms=t0, lifecycle_id="lc:disc", symbol="BTCUSDT",
+            position_side="LONG", quantity="0", entry_price="100", mark_price="110",
+            avg_close_price="110", leverage="5", unrealized_pnl="0",
+            realized_pnl="85", fill_pnl="100", report_id="rep:disc",
+            opened_at_ms=t0, closed_at_ms=close_ms, updated_at_ms=close_ms,
+        ))
+        s.add(Operation(
+            id="op:disc-close", trader_id=tid, round_start_ms=t0, lifecycle_id="lc:disc",
+            symbol="BTCUSDT", position_side="LONG", side="SELL", action="CLOSE",
+            started_at_ms=close_ms, ended_at_ms=close_ms, qty_before="10", qty_after="0",
+            avg_price="110", quote_value="1100",
+            entry_before="100", entry_after=None, realized_pnl="100",
+            parts_json="[]",
+        ))
+        # Open position for pre-calibration wallet derivation (10500 - 200 = 10300)
+        s.add(Position(
+            trader_id=tid, round_start_ms=t0, lifecycle_id="lc:open", symbol="ETHUSDT",
+            position_side="LONG", quantity="1", entry_price="1000", mark_price="1200",
+            leverage="5", unrealized_pnl="200", opened_at_ms=t0 + 90_000, closed_at_ms=0,
+            updated_at_ms=poll_ts,
+        ))
+        s.commit()
+
+    res = authed_client.get("/api/traders/binance:disc-of/operations-funds")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["round"]["wallet_balance"] == "10300"
+    live_pt = body["account_series"][-1]
+    assert live_pt["reason"] == "live"
+    assert live_pt["time_ms"] == poll_ts
+    assert live_pt["wallet"] == "10300"
+
+    disc_pos = next(p for p in body["positions"] if p["lifecycle_id"] == "lc:disc")
+    assert disc_pos["status"] == "DISCREPANCY"
+    assert disc_pos["realized_pnl"] == "85"
+    assert disc_pos["difference"] == "-15"
+    # CLOSE op retains gross 100 at close_ms; curve settles cleanly at 85 at close_ms + 1
+    assert disc_pos["series"][0]["time_ms"] == close_ms
+    assert disc_pos["series"][0]["total_pnl"] == "100"
+    assert disc_pos["series"][-1]["time_ms"] == close_ms + 1
+    assert disc_pos["series"][-1]["total_pnl"] == "85"

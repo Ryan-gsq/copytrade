@@ -23,6 +23,9 @@ export function DiscoverPage() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [priority, setPriority] = useState<'S' | 'A'>('A');
   const [pollInterval, setPollInterval] = useState(15);
+  const [transferInterval, setTransferInterval] = useState(30);
+  const [historyInterval, setHistoryInterval] = useState(60);
+  const [equityInterval, setEquityInterval] = useState(300);
   const [primaryProxyId, setPrimaryProxyId] = useState('DIRECT');
 
   const { data: proxies = [] } = useQuery({
@@ -59,6 +62,9 @@ export function DiscoverPage() {
         portfolio_id: pid,
         priority,
         poll_interval_seconds: pollInterval,
+        transfer_interval_seconds: transferInterval,
+        history_interval_seconds: historyInterval,
+        equity_interval_seconds: equityInterval,
         primary_proxy_id: primaryProxyId,
       }),
     onSuccess: (created) => {
@@ -352,7 +358,7 @@ export function DiscoverPage() {
                   {showAdvanced ? <ChevronUp className="h-4 w-4" strokeWidth={1.5} /> : <ChevronDown className="h-4 w-4" strokeWidth={1.5} />}
                 </button>
                 {showAdvanced ? (
-                  <div className="px-3.5 pb-3.5 pt-1 grid grid-cols-3 gap-2">
+                  <div className="px-3.5 pb-3.5 pt-1 grid grid-cols-2 sm:grid-cols-3 gap-2">
                     <div>
                       <label className="block text-[11px] text-[#6C6A64] mb-1">优先级</label>
                       <select value={priority} onChange={(e) => setPriority(e.target.value as 'S' | 'A')} className="input-warm w-full h-[32px] text-[12px]">
@@ -361,10 +367,34 @@ export function DiscoverPage() {
                       </select>
                     </div>
                     <div>
-                      <label className="block text-[11px] text-[#6C6A64] mb-1">频率(秒)</label>
+                      <label className="block text-[11px] text-[#6C6A64] mb-1">持仓/成交(秒)</label>
                       <select value={pollInterval} onChange={(e) => setPollInterval(Number(e.target.value))} className="input-warm w-full h-[32px] text-[12px] num">
                         {[5, 10, 15, 30, 60].map((s) => (
                           <option key={s} value={s}>{s}s</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-[#6C6A64] mb-1">出入金(秒)</label>
+                      <select value={transferInterval} onChange={(e) => setTransferInterval(Number(e.target.value))} className="input-warm w-full h-[32px] text-[12px] num">
+                        {[10, 15, 30, 60].map((s) => (
+                          <option key={s} value={s}>{s}s</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-[#6C6A64] mb-1">仓位历史(秒)</label>
+                      <select value={historyInterval} onChange={(e) => setHistoryInterval(Number(e.target.value))} className="input-warm w-full h-[32px] text-[12px] num">
+                        {[30, 60, 120, 300].map((s) => (
+                          <option key={s} value={s}>{s}s</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-[#6C6A64] mb-1">权益校准(秒)</label>
+                      <select value={equityInterval} onChange={(e) => setEquityInterval(Number(e.target.value))} className="input-warm w-full h-[32px] text-[12px] num">
+                        {[60, 300, 600, 1800, 3600].map((s) => (
+                          <option key={s} value={s}>{s >= 60 ? `${s / 60}m` : `${s}s`}</option>
                         ))}
                       </select>
                     </div>

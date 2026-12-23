@@ -475,6 +475,36 @@ class BinanceAdapter:
         except Exception:
             return None
 
+    async def get_mark_price_klines(
+        self,
+        symbol: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        interval: str = "1m",
+        limit: int = 30,
+        proxy_url: str | None = None,
+    ) -> list[list[Any]] | None:
+        """Return futures mark-price klines, `[]` on confirmed empty, or `None` on error."""
+        client = self._client_for(proxy_url)
+        try:
+            resp = await client.get(
+                f"{FAPI_BASE}/fapi/v1/markPriceKlines",
+                params={
+                    "symbol": symbol,
+                    "interval": interval,
+                    "startTime": start_ms,
+                    "endTime": end_ms,
+                    "limit": min(limit, 1000),
+                },
+            )
+            if resp.status_code != 200:
+                return None
+            body = resp.json()
+            return body if isinstance(body, list) else None
+        except Exception:
+            return None
+
     async def get_all_mark_prices(self, *, proxy_url: str | None = None) -> dict[str, Decimal]:
         client = self._client_for(proxy_url)
         try:

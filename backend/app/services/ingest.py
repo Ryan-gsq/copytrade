@@ -12,6 +12,7 @@ from ..domain.analytics import TransferSummaryRow
 from ..domain.engine import (
     ExistingPositionState,
     PositionDelta,
+    advance_underwater_state,
     diff_positions,
     evaluate_hysteresis,
     evaluate_transfer_context,
@@ -19,6 +20,7 @@ from ..domain.engine import (
     select_recipients,
     update_mfe_mae,
 )
+from ..domain.equity import parse_strict_decimal
 from ..domain.formatter import format_event_numbers, risk_summary
 from ..domain.position_risk import (
     CrossRisk,
@@ -53,6 +55,12 @@ from ..models import (
 )
 from ..storage.dialect import insert_or_ignore
 from ..storage.progress import advance_sync_state, get_backfill_cursor, get_sync_state
+from .equity import (
+    recompute_wallet_balance,
+    reconcile_partial_report_settlements,
+    resolve_trader_equity_state,
+    sync_estimated_balance,
+)
 from .ledger import (
     append_operation,
     close_position,
@@ -61,6 +69,7 @@ from .ledger import (
     pending_close,
     position_metrics,
     rebuild_operations,
+    reconcile_pending_reports,
     reconcile_report,
     record_extremes,
     record_snapshot,
@@ -108,6 +117,7 @@ def publish_event_in_tx(
     payload: dict[str, Any] | None = None,
     evidence: dict[str, Any] | None = None,
     revise: bool = False,
+    requeue_sent: bool = True,
 ) -> FeedEvent:
     """Insert a FeedEvent and deduplicated OutboxTasks inside the caller's transaction."""
     existing = session.scalar(select(FeedEvent).where(FeedEvent.id == event_id))
@@ -155,6 +165,9 @@ def publish_event_in_tx(
     if (trader.last_event_at_ms or 0) < occurred_at_ms:
         trader.last_event_at_ms = occurred_at_ms
 
+    if existing is not None and not requeue_sent:
+        return ev
+
     targets = load_target_subscriptions(session, trader.id)
     quiet = load_quiet_hours(session)
     recipients = select_recipients(
@@ -165,7 +178,7 @@ def publish_event_in_tx(
         at_ms=ts,
     )
     for rec in recipients:
-        if existing is not None:
+        if existing is not None and requeue_sent:
             session.execute(update(OutboxTask).where(
                 OutboxTask.event_id == ev.id, OutboxTask.target_id == rec.target_id, OutboxTask.status == "sent",
             ).values(status="pending", attempts=0, next_attempt_at_ms=ts))
@@ -192,10 +205,13 @@ def publish_event_in_tx(
 
 def _publish_operation(
     session: Session, trader: Trader, op: Operation, metrics: dict[str, Any], position: Position,
+    *, requeue_sent: bool = True,
 ) -> None:
     op.event_id = op.event_id or f"evt:op:{trader.portfolio_id}:{op.id}"
     principal = to_decimal(metrics.get("round_principal"))
     payload = {**metrics, **operation_fields(op, principal)}
+    if trader.equity_suspect and payload.get("equity_status") is None:
+        payload["equity_status"] = "suspect"
     payload["reference_price"] = payload["source"] == "snapshot" and op.action in ("REDUCE", "CLOSE")
     payload["is_estimated"] = position.is_estimated or payload["source"] == "snapshot"
     amount = payload["quantity_pct"]
@@ -233,7 +249,8 @@ def _publish_operation(
         matched_topics=[Topic.POSITION.value], action=op.action, symbol=op.symbol, position_side=op.position_side,
         title=title, summary=summary, occurred_at_ms=op.ended_at_ms, merge_count=payload["merge_count"],
         merge_window_seconds=payload["merge_window_seconds"], payload=payload,
-        evidence={"source": payload["source"], "fills": json.loads(op.parts_json)}, revise=True,
+        evidence={"source": payload["source"], "fills": json.loads(op.parts_json)},
+        revise=True, requeue_sent=requeue_sent,
     )
 
 
@@ -241,7 +258,7 @@ def replay_history(session: Session, trader: Trader, symbols: set[str] | None = 
     for op, position in rebuild_operations(session, trader, symbols=symbols):
         event = session.scalar(select(FeedEvent).where(FeedEvent.id == op.event_id))
         if event:
-            _publish_operation(session, trader, op, json.loads(event.payload_json), position)
+            _publish_operation(session, trader, op, json.loads(event.payload_json), position, requeue_sent=False)
 
 
 def update_close_event(session: Session, trader: Trader, position: Position) -> None:
@@ -252,7 +269,7 @@ def update_close_event(session: Session, trader: Trader, position: Position) -> 
     if op and op.event_id:
         event = session.scalar(select(FeedEvent).where(FeedEvent.id == op.event_id))
         if event:
-            _publish_operation(session, trader, op, json.loads(event.payload_json), position)
+            _publish_operation(session, trader, op, json.loads(event.payload_json), position, requeue_sent=False)
 
 
 def _collect_position_changes(
@@ -281,7 +298,7 @@ def _collect_position_changes(
     late_symbols: set[str] = set()
     if replay_orders is not None:
         last_id = cursor.get("order_id", 0)
-        progress["order_id"] = max((o["id"] for o in replay_orders), default=last_id)
+        progress["order_id"] = max(last_id, max((o["id"] for o in replay_orders), default=0))
         fills = [
             o for o in replay_orders
             if o["id"] > last_id and o["order_update_time_ms"] >= trader.sync_started_at_ms
@@ -613,7 +630,7 @@ def ingest_position_snapshot(
         progress["priced"] = priced
         if not historical and priced and cursor.get("priced", True):
             marks = {p.symbol: p.mark_price for p in normalized.values()}
-            equity, references = equity_at_changes(trader, existing_rows, marks, deltas)
+            equity, references = equity_at_changes(trader, existing_rows, marks, changes)
         else:
             equity = to_decimal(trader.margin_balance)
             references = [equity] * len(deltas)
@@ -631,15 +648,29 @@ def ingest_position_snapshot(
             session, trader, row_map, normalized, deltas, kept_untrusted,
             at_ms=at_ms, equity=equity, progress=progress,
         )
+        revised = reconcile_pending_reports(session, trader) if trader.initial_sync_done else []
+        late_symbols.update(position.symbol for position in revised)
         if historical and trader.initial_sync_done:
             rebuild_operations(session, trader)
+        if trader.initial_sync_done:
+            reconcile_partial_report_settlements(session, trader.id)
+        if trader.wallet_anchor is not None:
+            recompute_wallet_balance(session, trader)
+            sync_estimated_balance(session, trader)
 
         portfolio, risk, valued = value_portfolio(session, trader, capital=closing_capital if not row_map else None)
         by_key = {(p.row.symbol, p.row.position_side): p for p in valued}
         if not valued and existing_rows:
             closed_round = closed_round or existing_rows[0].round_start_ms
+        initial_keys = {
+            key for key, row in row_map.items()
+            if key not in prev_map or row.lifecycle_id != prev_map[key].lifecycle_id
+        }
         if priced and (valued or pending or existing_rows):
-            record_valuation(session, trader, at_ms, portfolio, risk, valued, closed_round=closed_round)
+            record_valuation(
+                session, trader, at_ms, portfolio, risk, valued,
+                closed_round=closed_round, initial_keys=initial_keys,
+            )
         for op, metrics, row in pending.values():
             current = by_key.get((op.symbol, op.position_side))
             final_position = current is not None and current.row == row and current.row.last_trade_ms == op.ended_at_ms
@@ -664,6 +695,8 @@ def ingest_position_snapshot(
                 _publish_operation(session, trader, op, metrics, row)
         if late_symbols and not historical:
             replay_history(session, trader, late_symbols)
+            for position in revised:
+                update_close_event(session, trader, position)
         if do_risk and (priced or not valued):
             removed = {
                 key for key, old_state in prev_map.items()
@@ -679,6 +712,7 @@ def ingest_position_snapshot(
 def record_valuation(
     session: Session, trader: Trader, at_ms: int, portfolio: Portfolio, risk: CrossRisk,
     valued: list[ValuedPosition], *, live: bool = False, closed_round: int | None = None,
+    initial_keys: set[tuple[str, str]] | None = None,
 ) -> int:
     changed = 0
     for item in valued:
@@ -697,8 +731,21 @@ def record_valuation(
         row.mfe_pct, row.mae_pct = d_str(mfe) or "0", d_str(mae) or "0"
         row.mfe_at_ms, row.mae_at_ms = peak_at, trough_at
         distance = item.fields["liquidation_distance_pct"]
-        if record_extremes(row, at_ms, item.pnl, item.exposure.mark * item.exposure.quantity,
-                           portfolio.leverage, to_decimal(distance) if distance is not None else None) or extreme:
+        lev_val = None if trader.equity_suspect else portfolio.leverage
+        dist_val = (
+            None if trader.equity_suspect
+            else (to_decimal(distance) if distance is not None else None)
+        )
+        if record_extremes(
+            row,
+            at_ms,
+            item.pnl,
+            item.exposure.mark * item.exposure.quantity,
+            lev_val,
+            dist_val,
+            entry_notional=item.exposure.entry * item.exposure.quantity,
+            initial=(row.symbol, row.position_side) in (initial_keys or ()),
+        ) or extreme:
             changed += 1
     if live and not changed:
         return 0
@@ -714,18 +761,67 @@ def record_valuation(
     return changed
 
 
+def _evaluate_bounded_metric_in_tx(
+    session: Session,
+    *,
+    trader: Trader,
+    rules: dict[str, HysteresisRule],
+    metric: str,
+    low_value: Decimal | None,
+    high_value: Decimal | None,
+    point_value: Decimal,
+    at_ms: int,
+    historical: bool,
+    estimated: bool,
+    context: dict[str, Any],
+    round_start: int | None = None,
+) -> str | None:
+    """Gate provisional equity-dependent metrics: trigger only if both bounds breach, recover only if both recover."""
+    rule = rules.get(metric)
+    if rule is None or not rule.enabled:
+        return None
+    if low_value is None or high_value is None or low_value == high_value:
+        return _evaluate_metric_in_tx(
+            session, trader=trader, rules=rules, metric=metric, estimated=estimated,
+            scope_key="portfolio", value=point_value, at_ms=at_ms, historical=historical,
+            context=context, evidence=context, round_start=round_start,
+        )
+    state = session.scalar(
+        select(RiskState).where(
+            RiskState.trader_id == trader.id,
+            RiskState.rule_id == rule.rule_id,
+            RiskState.scope_key == "portfolio",
+        )
+    )
+    currently_triggered = state.triggered if state is not None else False
+    res_low = evaluate_hysteresis(rule, currently_triggered, low_value)
+    res_high = evaluate_hysteresis(rule, currently_triggered, high_value)
+    # Only transition when both interval endpoints agree on the transition.
+    if res_low.transition is None or res_low.transition != res_high.transition:
+        return None
+    return _evaluate_metric_in_tx(
+        session, trader=trader, rules=rules, metric=metric, estimated=estimated,
+        scope_key="portfolio", value=point_value, at_ms=at_ms, historical=historical,
+        context=context, evidence=context, round_start=round_start,
+    )
+
+
 def evaluate_risk_metrics(
     session: Session, trader: Trader, at_ms: int, portfolio: Portfolio, risk: CrossRisk, valued: list[ValuedPosition],
     *, historical: bool = False, removed: set[tuple[str, str]] | None = None, closed_round: int | None = None,
 ) -> None:
     rules = get_effective_risk_rules(session, trader.id)
     estimated = any(item.row.is_estimated for item in valued)
+    eq_state = resolve_trader_equity_state(session, trader, has_positions=bool(valued), at_ms=at_ms)
     context = alert_metrics(portfolio, risk, valued)
+    if eq_state.status in ("provisional", "suspect", "unavailable"):
+        context["equity_status"] = eq_state.status
     for symbol, side in sorted(removed or ()):
         _evaluate_metric_in_tx(
             session, trader=trader, rules=rules, metric="underwater_hold_hours",
             scope_key=f"pos:{symbol}:{side}", value=ZERO, at_ms=at_ms, historical=historical,
-            context=context, round_start=closed_round,
+            context=context, evidence={"symbol": symbol, "side": side, "reason": "closed"},
+            round_start=closed_round,
         )
     session.flush()
     exposure: dict[str, Decimal] = {}
@@ -733,29 +829,124 @@ def evaluate_risk_metrics(
         symbol = item.row.symbol
         exposure[symbol] = exposure.get(symbol, ZERO) + item.exposure.mark * item.exposure.quantity
     loss = portfolio.floating_pct
-    metrics = {
-        "open_position_loss_pct": max(-loss, ZERO) if loss is not None else None,
-        "margin_ratio_pct": risk.margin_ratio(portfolio.equity),
-        "nominal_leverage": portfolio.leverage,
-        "concentration_pct": percentage(max(exposure.values(), default=ZERO), portfolio.notional),
-    }
-    for metric, value in metrics.items():
-        if value is not None or not valued:
-            _evaluate_metric_in_tx(
-                session, trader=trader, rules=rules, metric=metric, estimated=estimated,
-                scope_key="portfolio", value=value or ZERO, at_ms=at_ms, historical=historical,
-                context=context, evidence=context, round_start=closed_round if not valued else None,
-            )
+    open_loss_val = max(-loss, ZERO) if loss is not None else None
+    if open_loss_val is not None or not valued:
+        _evaluate_metric_in_tx(
+            session, trader=trader, rules=rules, metric="open_position_loss_pct", estimated=estimated,
+            scope_key="portfolio", value=open_loss_val or ZERO, at_ms=at_ms, historical=historical,
+            context=context, evidence=context, round_start=closed_round if not valued else None,
+        )
+
+    # Gate equity-dependent metrics (nominal_leverage, margin_ratio_pct) strictly BEFORE evaluation.
+    if eq_state.status in ("verified", "provisional"):
+        eq_low = (
+            eq_state.wallet_lower + portfolio.floating
+            if eq_state.wallet_lower is not None else None
+        )
+        eq_high = (
+            eq_state.wallet_upper + portfolio.floating
+            if eq_state.wallet_upper is not None else None
+        )
+        if not valued:
+            for eq_metric in ("margin_ratio_pct", "nominal_leverage"):
+                _evaluate_metric_in_tx(
+                    session, trader=trader, rules=rules, metric=eq_metric, estimated=estimated,
+                    scope_key="portfolio", value=ZERO, at_ms=at_ms, historical=historical,
+                    context=context, evidence=context, round_start=closed_round,
+                )
+        else:
+            mr_point = risk.margin_ratio(portfolio.equity)
+            if mr_point is not None:
+                if eq_state.status == "provisional":
+                    mr_low = (
+                        risk.margin_ratio(eq_high)
+                        if (eq_high is not None and eq_high > ZERO)
+                        else (Decimal("Infinity") if (eq_high is not None and eq_high <= ZERO) else None)
+                    )
+                    mr_high = (
+                        risk.margin_ratio(eq_low)
+                        if (eq_low is not None and eq_low > ZERO)
+                        else (Decimal("Infinity") if (eq_low is not None and eq_low <= ZERO) else None)
+                    )
+                    _evaluate_bounded_metric_in_tx(
+                        session, trader=trader, rules=rules, metric="margin_ratio_pct",
+                        low_value=mr_low, high_value=mr_high, point_value=mr_point,
+                        at_ms=at_ms, historical=historical, estimated=estimated, context=context,
+                    )
+                else:
+                    _evaluate_metric_in_tx(
+                        session, trader=trader, rules=rules, metric="margin_ratio_pct", estimated=estimated,
+                        scope_key="portfolio", value=mr_point, at_ms=at_ms, historical=historical,
+                        context=context, evidence=context,
+                    )
+            lev_point = portfolio.leverage
+            if lev_point is not None:
+                if eq_state.status == "provisional":
+                    lev_low = (
+                        portfolio.notional / eq_high
+                        if (eq_high is not None and eq_high > ZERO)
+                        else (Decimal("Infinity") if (eq_high is not None and eq_high <= ZERO) else None)
+                    )
+                    lev_high = (
+                        portfolio.notional / eq_low
+                        if (eq_low is not None and eq_low > ZERO)
+                        else (Decimal("Infinity") if (eq_low is not None and eq_low <= ZERO) else None)
+                    )
+                    _evaluate_bounded_metric_in_tx(
+                        session, trader=trader, rules=rules, metric="nominal_leverage",
+                        low_value=lev_low, high_value=lev_high, point_value=lev_point,
+                        at_ms=at_ms, historical=historical, estimated=estimated, context=context,
+                    )
+                else:
+                    _evaluate_metric_in_tx(
+                        session, trader=trader, rules=rules, metric="nominal_leverage", estimated=estimated,
+                        scope_key="portfolio", value=lev_point, at_ms=at_ms, historical=historical,
+                        context=context, evidence=context,
+                    )
+
+    # Price-only metrics always run whenever positions + marks are fresh.
+    conc_val = percentage(max(exposure.values(), default=ZERO), portfolio.notional)
+    if conc_val is not None or not valued:
+        _evaluate_metric_in_tx(
+            session, trader=trader, rules=rules, metric="concentration_pct", estimated=estimated,
+            scope_key="portfolio", value=conc_val or ZERO, at_ms=at_ms, historical=historical,
+            context=context, evidence=context, round_start=closed_round if not valued else None,
+        )
     for item in valued:
         row = item.row
-        hours = Decimal(max(0, at_ms - row.opened_at_ms)) / Decimal(3_600_000) if item.pnl < ZERO else ZERO
-        _evaluate_metric_in_tx(
-            session, trader=trader, rules=rules, metric="underwater_hold_hours", estimated=row.is_estimated,
-            scope_key=f"pos:{row.symbol}:{row.position_side}", value=hours, at_ms=at_ms, historical=historical,
-            context=alert_metrics(portfolio, risk, valued, row.symbol, row.position_side),
-            evidence={"symbol": row.symbol, "side": row.position_side, "unrealized_pnl": d_str(item.pnl, 2),
-                      "opened_at_ms": row.opened_at_ms},
+        entry_notional = item.exposure.entry * item.exposure.quantity
+        row.underwater_since_ms, row.profitable_since_ms, row.max_underwater_ms, recovered = (
+            advance_underwater_state(
+                underwater_since_ms=row.underwater_since_ms,
+                profitable_since_ms=row.profitable_since_ms,
+                max_underwater_ms=row.max_underwater_ms or 0,
+                at_ms=at_ms,
+                pnl=item.pnl,
+                entry_notional=entry_notional,
+                opened_at_ms=row.opened_at_ms,
+            )
         )
+        if item.pnl < ZERO:
+            if row.underwater_since_ms is None:
+                continue
+            hours = Decimal(max(0, at_ms - row.underwater_since_ms)) / Decimal(3_600_000)
+            if hours <= ZERO:
+                continue
+            _evaluate_metric_in_tx(
+                session, trader=trader, rules=rules, metric="underwater_hold_hours", estimated=row.is_estimated,
+                scope_key=f"pos:{row.symbol}:{row.position_side}", value=hours, at_ms=at_ms, historical=historical,
+                context=alert_metrics(portfolio, risk, valued, row.symbol, row.position_side),
+                evidence={"symbol": row.symbol, "side": row.position_side, "unrealized_pnl": d_str(item.pnl, 2),
+                          "opened_at_ms": row.opened_at_ms, "underwater_since_ms": row.underwater_since_ms},
+            )
+        elif recovered:
+            _evaluate_metric_in_tx(
+                session, trader=trader, rules=rules, metric="underwater_hold_hours", estimated=row.is_estimated,
+                scope_key=f"pos:{row.symbol}:{row.position_side}", value=ZERO, at_ms=at_ms, historical=historical,
+                context=alert_metrics(portfolio, risk, valued, row.symbol, row.position_side),
+                evidence={"symbol": row.symbol, "side": row.position_side, "unrealized_pnl": d_str(item.pnl, 2),
+                          "opened_at_ms": row.opened_at_ms, "profitable_since_ms": row.profitable_since_ms},
+            )
 
 
 def ingest_transfers(
@@ -813,7 +1004,7 @@ def ingest_transfers(
                 fact.occurred_at_ms, fact.direction, fact.trans_type, fact.amount, None, True, fact.coin,
             ))
         # Detail and transfer polling can return the same flows in either order.
-        if pending and not historical and trader.last_detail_poll_ms:
+        if pending and not historical and trader.last_detail_poll_ms and trader.wallet_anchor is None:
             for fact in pending:
                 if fact.coin == "USDT" and trader.sync_started_at_ms <= fact.occurred_at_ms <= trader.last_detail_poll_ms:
                     cur_margin += -fact.amount if fact.direction == "DEPOSIT" else fact.amount
@@ -866,9 +1057,22 @@ def ingest_transfers(
             feed_event_id: str | None = None
             if not is_hist:
                 before, before_risk, _ = value_portfolio(session, trader)
+                applied_cash = False
+                cash_change = fact.amount if fact.direction == "DEPOSIT" else -fact.amount
                 if (trader.last_detail_poll_ms or trader.last_position_poll_ms) and fact.coin == "USDT":
-                    cur_margin += fact.amount if fact.direction == "DEPOSIT" else -fact.amount
-                    trader.estimated_balance = d_str(cur_margin, 2) or "0"
+                    if trader.wallet_anchor is not None:
+                        if trader.wallet_anchor_at_ms is not None and fact.occurred_at_ms > trader.wallet_anchor_at_ms:
+                            cur_wallet = parse_strict_decimal(trader.wallet_balance)
+                            if cur_wallet is None:
+                                cur_wallet = to_decimal(trader.wallet_anchor)
+                            trader.wallet_balance = d_str(cur_wallet + cash_change) or "0"
+                            cur_margin += cash_change
+                            trader.estimated_balance = d_str(cur_margin, 2) or "0"
+                            applied_cash = True
+                    else:
+                        cur_margin += cash_change
+                        trader.estimated_balance = d_str(cur_margin, 2) or "0"
+                        applied_cash = True
                 feed_event_id = f"evt:tr:{trader.portfolio_id}:{fact.source_id}"
                 verb = "转入" if fact.direction == "DEPOSIT" else "转出"
                 ratio_txt = (
@@ -890,12 +1094,8 @@ def ingest_transfers(
                             "before_down_pct": d_str(before_risk.down_pct, 2),
                             "before_up_pct": d_str(before_risk.up_pct, 2),
                         })
-                        cash_change = fact.amount if fact.direction == "DEPOSIT" else -fact.amount
                         prior_equity = cur_margin - cash_change
-                        if (
-                            (trader.last_detail_poll_ms or trader.last_position_poll_ms)
-                            and prior_equity > ZERO and cur_margin > ZERO and fact.coin == "USDT"
-                        ):
+                        if applied_cash and prior_equity > ZERO and cur_margin > ZERO:
                             context["leverage_cash"] = d_str(before.notional / cur_margin - before.notional / prior_equity, 8)
                             context["before_leverage"] = d_str(before.notional / prior_equity, 2)
                         portfolio, risk, _ = value_portfolio(session, trader, capital=capital)
@@ -1002,6 +1202,9 @@ def ingest_transfers(
                 replay_history(session, trader, split)
         if trader.current_round and any(f.occurred_at_ms <= (trader.current_round.estimated_at_ms or 0) for f in pending):
             refresh_transfer_principals(session, trader)
+        if pending and trader.wallet_anchor is not None:
+            recompute_wallet_balance(session, trader)
+            sync_estimated_balance(session, trader)
     return inserted_count
 
 
@@ -1071,16 +1274,36 @@ def _evaluate_metric_in_tx(
                 ev_side = parts[2]
                 scope_prefix = f" · {ev_symbol} {'多' if ev_side == 'LONG' else '空'}"
         feed_id = f"evt:risk:{trader.portfolio_id}:{rule.metric}:{scope_key}:{at_ms}"
-        summary_tail = (
-            "（翻红或平仓后自动复位）"
-            if rule.metric == "underwater_hold_hours"
-            else f"（恢复线 {rec_txt}{rule.unit}）"
-        )
         snap_round = round_start if round_start is not None else (
             trader.current_round.started_at_ms if trader.current_round else None
         )
         record_snapshot(session, trader, at_ms, res.transition, feed_id, context, round_start=snap_round)
-        summary_prefix = "当前持仓浮亏占本金" if rule.metric == "open_position_loss_pct" else "当前"
+        if rule.metric == "underwater_hold_hours":
+            title_text = (
+                f"已恢复 · {rule.name}{scope_prefix}"
+                if recovered
+                else f"{rule.name}{scope_prefix} {val_txt}{rule.unit}"
+            )
+            if recovered:
+                is_closed = bool(evidence and evidence.get("reason") == "closed")
+                summary_text = (
+                    "该仓已平仓，浮亏扛单告警已复位"
+                    if is_closed
+                    else "已摆脱浮亏，连续浮亏计时已清零复位"
+                )
+            else:
+                summary_text = (
+                    f"当前连续浮亏 {val_txt}{rule.unit}，已越过触发线 {trig_txt}{rule.unit}"
+                    "（浮盈 ≥0.5%、持续翻红 30 分钟或平仓后复位）"
+                )
+        else:
+            summary_prefix = "当前持仓浮亏占本金" if rule.metric == "open_position_loss_pct" else "当前"
+            title_text = ("已恢复 · " if recovered else "") + f"{rule.name}{scope_prefix} {val_txt}{rule.unit}"
+            summary_text = (
+                f"{summary_prefix} {val_txt}{rule.unit}，已回到恢复线 {rec_txt}{rule.unit} 以内"
+                if recovered
+                else f"{summary_prefix} {val_txt}{rule.unit}，已越过触发线 {trig_txt}{rule.unit}（恢复线 {rec_txt}{rule.unit}）"
+            )
         publish_event_in_tx(
             session,
             trader=trader,
@@ -1090,9 +1313,8 @@ def _evaluate_metric_in_tx(
             action="RISK_RECOVERED" if recovered else EventAction.RISK_BREACH.value,
             symbol=ev_symbol,
             position_side=ev_side,
-            title=("已恢复 · " if recovered else "") + f"{rule.name}{scope_prefix} {val_txt}{rule.unit}",
-            summary=(f"{summary_prefix} {val_txt}{rule.unit}，已回到恢复线 {rec_txt}{rule.unit} 以内"
-                     if recovered else f"{summary_prefix} {val_txt}{rule.unit}，已越过触发线 {trig_txt}{rule.unit}{summary_tail}"),
+            title=title_text,
+            summary=summary_text,
             occurred_at_ms=at_ms,
             has_risk=not recovered,
             risk_reason=None if recovered else f"{rule.name}{scope_prefix} {val_txt}{rule.unit} ≥ {trig_txt}{rule.unit} · 规则 v{rule.version}",

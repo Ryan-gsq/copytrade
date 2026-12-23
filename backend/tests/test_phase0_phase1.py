@@ -347,8 +347,8 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
     empty_eng = create_db_engine(Settings(database_path=str(tmp_path / "empty.sqlite3"), secret_key="k"))
     try:
         r = adopt_and_upgrade(empty_eng)
-        assert r.current_revision == "0001_initial"
-        assert r.table_count == 26
+        assert r.current_revision == r.head_revision
+        assert r.table_count == 27
         ok, fk = run_sqlite_integrity_check(empty_eng)
         assert ok and fk == 0
         with empty_eng.connect() as conn:
@@ -356,7 +356,7 @@ def test_alembic_adoption_and_metadata_sync(tmp_path: Path) -> None:
             assert diffs == [], f"Unexpected Alembic diffs: {diffs}"
         # Idempotent double upgrade
         r2 = adopt_and_upgrade(empty_eng)
-        assert r2.previous_revision == "0001_initial" and r2.current_revision == "0001_initial"
+        assert r2.previous_revision == r2.current_revision == r.head_revision
     finally:
         empty_eng.dispose()
 
@@ -418,6 +418,10 @@ class _StubExchange:
         # Return deterministic close=52000 for 1m bar
         start_ms = int(kwargs["start_ms"])
         return [[start_ms, "51000", "52500", "50500", "52000", "10"]]
+
+    async def get_mark_price_klines(self, symbol: str, **kwargs: Any) -> list[list[Any]] | None:
+        start_ms = int(kwargs["start_ms"])
+        return [[start_ms, "51000", "52000", "50500", "51500", "0"]]
 
     async def get_all_mark_prices(self, **kwargs: Any) -> dict[str, Decimal]:
         return {}
@@ -674,6 +678,19 @@ def test_watchlist_query_count_constant_for_30_traders(session_factory: sessionm
                     created_at_ms=ts - i,
                 )
             )
+            t.wallet_anchor = "10000"
+            t.wallet_anchor_at_ms = ts - 2000
+            t.wallet_balance = "10500"
+            t.wallet_lower = "9900"
+            t.wallet_upper = "10100"
+            advance_sync_state(
+                session,
+                tid,
+                "equity",
+                "live",
+                cursor={"verified": True, "bounds_at_ms": ts - 2000},
+                at_ms=ts - 1000,
+            )
 
     with session_factory() as session:
         engine = session.get_bind()
@@ -690,7 +707,11 @@ def test_watchlist_query_count_constant_for_30_traders(session_factory: sessionm
             event.remove(engine, "before_cursor_execute", _before_cursor_execute)
 
         assert len(summaries) == 30
-        assert len(selects) <= 8, f"Expected <= 8 SELECTs for 30 traders, got {len(selects)}"
+        assert len(selects) <= 11, f"Expected <= 11 SELECTs for 30 traders, got {len(selects)}"
+        assert all(
+            Decimal(s.wallet_lower or "0") == Decimal("10400") and Decimal(s.wallet_upper or "0") == Decimal("10600")
+            for s in summaries
+        )
 
 
 def test_mfe_mae_independent_monotonic_on_partial_close() -> None:

@@ -7,6 +7,7 @@ interface LivePortfolio extends PositionSnapshot {
   source: 'ws' | 'rest';
   updatedAt: number;
   complete: boolean;
+  partial?: boolean;
 }
 
 export function useLivePrices(traderId: string, symbols: string[], enabled: boolean) {
@@ -37,10 +38,23 @@ export function useLivePrices(traderId: string, symbols: string[], enabled: bool
           setLive(null);
           return;
         }
-        setLive({
-          ...data, traderId,
-          source: data.source ?? 'ws', updatedAt: data.ts,
-          complete: data.positions.every(p => Boolean(data.prices?.[p.symbol])),
+        const isComplete = data.positions.every((p) => Boolean(data.prices?.[p.symbol]));
+        setLive((prev) => {
+          if (isComplete) {
+            return {
+              ...data,
+              traderId,
+              source: data.source ?? 'ws',
+              updatedAt: data.ts!,
+              complete: true,
+              partial: false,
+            };
+          }
+          // Preserve last complete portfolio valuation with its original timestamp when quotes are partial.
+          if (prev && prev.traderId === traderId && prev.complete) {
+            return { ...prev, partial: true };
+          }
+          return null;
         });
       } catch {
         setLive(null);
